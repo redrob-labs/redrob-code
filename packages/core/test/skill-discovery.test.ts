@@ -2,7 +2,7 @@ import fs from "fs/promises"
 import path from "path"
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
-import { HttpClient, HttpClientResponse } from "effect/unstable/http"
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/unstable/http"
 import { AppNodeBuilder } from "@redrob-code/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@redrob-code/core/effect/app-node-platform"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
@@ -12,15 +12,32 @@ import { tmpdir } from "./fixture/tmpdir"
 
 const base = "https://skills.example.test/catalog/"
 
-async function pull(skills: unknown[], files: Record<string, string> = {}, cache?: Awaited<ReturnType<typeof tmpdir>>) {
+async function pull(
+  skills: unknown[],
+  files: Record<string, string> = {},
+  cache?: Awaited<ReturnType<typeof tmpdir>>,
+  index?: "offline" | "invalid",
+) {
   const tmp = cache ?? (await tmpdir())
   const requests: string[] = []
   const http = Layer.succeed(
     HttpClient.HttpClient,
     HttpClient.make((request) =>
       Effect.sync(() => requests.push(request.url)).pipe(
+        Effect.flatMap(() =>
+          index === "offline"
+            ? Effect.fail(
+                new HttpClientError.HttpClientError({ reason: new HttpClientError.TransportError({ request }) }),
+              )
+            : Effect.void,
+        ),
         Effect.map(() => {
-          const body = request.url === `${base}index.json` ? JSON.stringify({ skills }) : files[request.url]
+          const body =
+            request.url === `${base}index.json`
+              ? index === "invalid"
+                ? "<html>captive portal</html>"
+                : JSON.stringify({ skills })
+              : files[request.url]
           return HttpClientResponse.fromWeb(
             request,
             new Response(body ?? "Not Found", { status: body === undefined ? 404 : 200 }),
@@ -47,7 +64,9 @@ describe("SkillDiscovery.pull", () => {
     try {
       expect(result.directories).toEqual([])
       expect(result.requests).toEqual([`${base}index.json`])
-      expect(await fs.readdir(result.tmp.path)).toEqual([])
+      // Only the copy of the index is written, no skill folder.
+      expect(await fs.readdir(result.tmp.path)).toEqual(["skills"])
+      expect(await fs.readdir(path.join(result.tmp.path, "skills"))).toEqual([`${Bun.hash(base).toString(16)}.json`])
     } finally {
       await result.tmp[Symbol.asyncDispose]()
     }
@@ -58,7 +77,9 @@ describe("SkillDiscovery.pull", () => {
     try {
       expect(result.directories).toEqual([])
       expect(result.requests).toEqual([`${base}index.json`])
-      expect(await fs.readdir(result.tmp.path)).toEqual([])
+      // Only the copy of the index is written, no skill folder.
+      expect(await fs.readdir(result.tmp.path)).toEqual(["skills"])
+      expect(await fs.readdir(path.join(result.tmp.path, "skills"))).toEqual([`${Bun.hash(base).toString(16)}.json`])
     } finally {
       await result.tmp[Symbol.asyncDispose]()
     }
@@ -69,7 +90,9 @@ describe("SkillDiscovery.pull", () => {
     try {
       expect(result.directories).toEqual([])
       expect(result.requests).toEqual([`${base}index.json`])
-      expect(await fs.readdir(result.tmp.path)).toEqual([])
+      // Only the copy of the index is written, no skill folder.
+      expect(await fs.readdir(result.tmp.path)).toEqual(["skills"])
+      expect(await fs.readdir(path.join(result.tmp.path, "skills"))).toEqual([`${Bun.hash(base).toString(16)}.json`])
     } finally {
       await result.tmp[Symbol.asyncDispose]()
     }
@@ -80,7 +103,9 @@ describe("SkillDiscovery.pull", () => {
     try {
       expect(result.directories).toEqual([])
       expect(result.requests).toEqual([`${base}index.json`])
-      expect(await fs.readdir(result.tmp.path)).toEqual([])
+      // Only the copy of the index is written, no skill folder.
+      expect(await fs.readdir(result.tmp.path)).toEqual(["skills"])
+      expect(await fs.readdir(path.join(result.tmp.path, "skills"))).toEqual([`${Bun.hash(base).toString(16)}.json`])
     } finally {
       await result.tmp[Symbol.asyncDispose]()
     }
@@ -158,6 +183,31 @@ describe("SkillDiscovery.pull", () => {
       await pull([{ name: "deploy", version: "3", files: ["SKILL.md"] }], { [`${base}deploy/SKILL.md`]: "# New" }, tmp)
       expect(await fs.readFile(path.join(root, "SKILL.md"), "utf8")).toBe("# New")
       expect(await Bun.file(path.join(root, "old.md")).exists()).toBe(false)
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  })
+
+  test.each(["offline", "invalid"] as const)("uses the last index when the index is %s", async (index) => {
+    const tmp = await tmpdir()
+    try {
+      const files = { [`${base}deploy/SKILL.md`]: "# Deploy", [`${base}old/SKILL.md`]: "# Old" }
+      await pull(
+        [
+          { name: "deploy", version: "1", files: ["SKILL.md"] },
+          { name: "old", files: ["SKILL.md"] },
+        ],
+        files,
+        tmp,
+      )
+      // The source drops `old`; its folder stays on disk.
+      const online = await pull([{ name: "deploy", version: "1", files: ["SKILL.md"] }], files, tmp)
+      expect(online.directories).toHaveLength(1)
+
+      const second = await pull([], {}, tmp, index)
+      expect(second.directories).toEqual(online.directories)
+      expect(second.requests).toContain(`${base}index.json`)
+      expect(second.requests.every((url) => url === `${base}index.json`)).toBe(true)
     } finally {
       await tmp[Symbol.asyncDispose]()
     }

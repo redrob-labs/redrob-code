@@ -100,17 +100,26 @@ const layer = Layer.effect(
         const base = url.endsWith("/") ? url : `${url}/`
         const source = new URL(base)
         const index = new URL("index.json", source).href
+        const sourceRoot = path.resolve(global.cache, "skills", Bun.hash(base).toString(16))
+        // The last index that decoded. When a fetch fails it stands in, so the skills it listed stay
+        // available offline and a skill the source has since removed does not come back.
+        const lastIndex = `${sourceRoot}.json`
         const data = yield* HttpClientRequest.get(index).pipe(
           HttpClientRequest.acceptJson,
           http.execute,
           Effect.flatMap(HttpClientResponse.schemaBodyJson(Index)),
+          Effect.tap((fetched) => fs.writeWithDirs(lastIndex, JSON.stringify(fetched)).pipe(Effect.ignore)),
           Effect.catch((error) =>
-            Effect.logError("failed to fetch skill index", { url: index, error }).pipe(Effect.as(undefined)),
+            Effect.logError("failed to fetch skill index", { url: index, error }).pipe(
+              Effect.andThen(fs.readJson(lastIndex)),
+              Effect.flatMap(Schema.decodeUnknownEffect(Index)),
+              Effect.tap(() => Effect.logWarning("using the last skill index fetched", { url: index })),
+              Effect.orElseSucceed(() => undefined),
+            ),
           ),
         )
         if (!data) return []
 
-        const sourceRoot = path.resolve(global.cache, "skills", Bun.hash(base).toString(16))
         return yield* Effect.forEach(
           data.skills.flatMap((skill) => {
             if (!isSafeSegment(skill.name)) {
