@@ -43,6 +43,7 @@ mod popup {
         pub fn hide(&mut self) {}
         pub fn toggle(&mut self, _: tray_icon::Rect, _: &Facts) {}
         pub fn render(&self, _: &Facts) {}
+        pub fn focus_lost(&self) {}
         pub fn is(&self, _: tao::window::WindowId) -> bool {
             false
         }
@@ -507,8 +508,8 @@ fn main() {
                 }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } => {
-                if let Some(popup) = popup.as_mut().filter(|p| p.is(window_id)) {
-                    popup.hide();
+                if let Some(popup) = popup.as_ref().filter(|p| p.is(window_id)) {
+                    popup.focus_lost();
                 }
             }
             Event::UserEvent(UserEvent::Popup(message)) => {
