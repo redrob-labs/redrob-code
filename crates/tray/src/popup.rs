@@ -119,6 +119,17 @@ impl Popup {
         self.window.set_focus();
     }
 
+    /// The window lost the focus. That is also what Windows says when a click inside the popup
+    /// hands the focus to the web view, so close only when the page does not have it either, a
+    /// moment later. (When the page had it, its own blur closes the popup: assets/popup.html.)
+    pub fn focus_lost(&self) {
+        let _ = self.webview.evaluate_script("setTimeout(() => { if (!document.hasFocus()) post('hide') }, 150)");
+    }
+
+    pub fn is(&self, id: tao::window::WindowId) -> bool {
+        self.window.id() == id
+    }
+
     /// Next to the icon: above a bottom taskbar, below a top menu bar, inside the screen.
     fn place(&self, icon: tray_icon::Rect) {
         let scale = self.window.scale_factor();
@@ -148,7 +159,4 @@ impl Popup {
         let _ = self.webview.evaluate_script(&format!("render({data})"));
     }
 
-    pub fn is(&self, id: tao::window::WindowId) -> bool {
-        self.window.id() == id
-    }
 }
