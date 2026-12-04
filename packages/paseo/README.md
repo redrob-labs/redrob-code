@@ -9,22 +9,30 @@ paying for the models.
 ## Setup
 
 1. Install [Paseo](https://github.com/getpaseo/paseo/releases/latest).
-2. Install Redrob Code and sign in:
+2. Install [Redrob Code](https://github.com/redrob-labs/redrob-code/releases/latest). On macOS open
+   the `.dmg` and move `Redrob Code` to Applications; on Windows run the `-setup.exe`.
+3. Sign in. A browser opens; approve the code in the console.
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/redrob-labs/redrob-code/main/install | bash
-   redrob providers login --provider redrob
+   # macOS Terminal
+   "/Applications/Redrob Code.app/Contents/MacOS/redrob" providers login --provider redrob --method "Connect Redrob"
    ```
 
-   On Windows: `irm https://raw.githubusercontent.com/redrob-labs/redrob-code/main/install.ps1 | iex`
-
-3. In Paseo, turn on **Settings → Plugins → Enable plugins**, then install:
-
-   ```bash
-   paseo plugin add github:redrob-labs/redrob-code:packages/paseo
+   ```powershell
+   # Windows PowerShell
+   & "$env:LOCALAPPDATA\Redrob\bin\redrob.exe" providers login --provider redrob --method "Connect Redrob"
    ```
 
-4. Pick **Redrob Code** when you start an agent. Modes are `build` and `plan`.
+4. In Paseo, turn on **Settings → Plugins → Enable plugins**, then install this in **Plugin source**:
+
+   ```text
+   github:redrob-labs/redrob-code:packages/paseo
+   ```
+
+5. Pick **Redrob Code** when you start an agent. Modes are `build` and `plan`.
+
+The plugin looks for `redrob` in `~/.redrob/bin`, then macOS `/Applications/Redrob Code.app` or
+Windows `%LOCALAPPDATA%\Redrob\bin`, then PATH.
 
 ## Browser
 
