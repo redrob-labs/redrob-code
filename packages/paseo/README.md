@@ -26,7 +26,7 @@ paying for the models.
 4. In Paseo, turn on **Settings → Plugins → Enable plugins**, then install this in **Plugin source**:
 
    ```text
-   github:redrob-labs/redrob-code:packages/paseo
+   redrob-labs/redrob-code
    ```
 
 5. Pick **Redrob Code** when you start an agent. Modes are `build` and `plan`.

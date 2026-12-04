@@ -25,7 +25,7 @@
 4. Paseo에서 **Settings → Plugins → Enable plugins**를 켜고, **Plugin source**에 아래를 넣어 설치해요.
 
    ```text
-   github:redrob-labs/redrob-code:packages/paseo
+   redrob-labs/redrob-code
    ```
 
 5. 에이전트를 시작할 때 **Redrob Code**를 골라요. 모드는 `build`, `plan`이에요.
