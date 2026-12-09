@@ -42,6 +42,7 @@ mod popup {
             false
         }
         pub fn hide(&mut self) {}
+        pub fn page_hide(&mut self) {}
         pub fn toggle(&mut self, _: tray_icon::Rect, _: &Facts) {}
         pub fn render(&self, _: &Facts) {}
         pub fn focus_lost(&self) {}
@@ -214,16 +215,24 @@ fn start_daemon() -> Option<engine::Record> {
     None
 }
 
-/// Sign in again: `redrob drive setup` asks the engine for a sign-in and opens it in the browser.
+/// Sign in again, off the event loop: ask the engine for a sign-in (`POST /desk/login`) and open
+/// its page in the browser from here. A hidden `redrob drive setup` started from the tray could not
+/// open the browser on Windows, so the button did nothing.
 fn sign_in() {
-    let mut command = std::process::Command::new(redrob_bin());
-    command.args(["drive", "setup"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let _ = command.spawn();
+    std::thread::spawn(|| {
+        let Some(record) = start_daemon() else { return };
+        let response = agent()
+            .post(&desk_url(&record, "/desk/login"))
+            .header("Authorization", &engine::authorization(&record.secret))
+            .send_empty();
+        let url = response.ok().and_then(|mut r| r.body_mut().read_to_string().ok()).and_then(|body| {
+            let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+            value.get("verificationUriComplete").and_then(serde_json::Value::as_str).map(str::to_string)
+        });
+        if let Some(url) = url.filter(|u| u.starts_with("https://")) {
+            let _ = open::that_detached(url);
+        }
+    });
 }
 
 /// Pause (`false`) or resume (`true`) the connection: `POST /desk/enable`.
@@ -548,7 +557,7 @@ fn main() {
                         popup.hide();
                         let _ = open::that_detached(&chat);
                     }
-                    "hide" => popup.hide(),
+                    "hide" => popup.page_hide(),
                     "login" => {
                         popup.hide();
                         sign_in();
