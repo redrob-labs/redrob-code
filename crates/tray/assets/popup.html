@@ -88,7 +88,7 @@ const T = {
   ko: {
     name: "레드롭 드라이브", folders: "내 PC 폴더", recent: "레드롭이 최근에 한 일",
     on: "연결됨", paused: "잠시 멈춤", offline: "연결 안 됨", signedOut: "로그인하면 레드롭 챗과 연결돼요",
-    chat: "레드롭 챗에서 정리하기",
+    chat: "레드롭 챗에서 정리하기", signIn: "다시 로그인",
     empty: "아직 한 일이 없어요. 레드롭 챗에서 내 PC 파일을 물어보세요.",
     desktop: "바탕화면", documents: "문서", downloads: "다운로드", pictures: "사진",
     list: n => `'${n}' 폴더를 봤어요`, read: n => `${n} 파일을 읽었어요`, write: n => `${n} 파일을 저장했어요`,
@@ -98,7 +98,7 @@ const T = {
   en: {
     name: "Redrob Drive", folders: "Folders on this PC", recent: "What Redrob did lately",
     on: "Connected", paused: "Paused", offline: "Not connected", signedOut: "Sign in to connect to Redrob Chat",
-    chat: "Organize in Redrob Chat",
+    chat: "Organize in Redrob Chat", signIn: "Sign in again",
     empty: "Nothing yet. Ask Redrob Chat about files on this PC.",
     desktop: "Desktop", documents: "Documents", downloads: "Downloads", pictures: "Pictures",
     list: n => `Looked in '${n}'`, read: n => `Read ${n}`, write: n => `Saved ${n}`,
@@ -136,13 +136,16 @@ function ago(ts) {
 $("name").textContent = T.name;
 $("foldersTitle").textContent = T.folders;
 $("recentTitle").textContent = T.recent;
+let signedOut = false;
 $("chat").textContent = T.chat;
-$("chat").onclick = () => post("chat");
+$("chat").onclick = () => post(signedOut ? "login" : "chat");
 window.render = data => {
   const state = ["on", "paused", "offline"].includes(data.state) ? data.state : "offline";
   $("pill").className = `pill ${state}`;
   $("pill").textContent = T[state];
-  $("email").textContent = data.email || T.signedOut;
+  signedOut = !!data.signedOut;
+  $("email").textContent = signedOut ? T.signedOut : data.email || T.signedOut;
+  $("chat").textContent = signedOut ? T.signIn : T.chat;
   const folders = $("folders");
   folders.replaceChildren(...(data.folders || []).map((key, i) => {
     const b = document.createElement("button");

@@ -28,6 +28,7 @@ mod popup {
     pub struct Facts<'a> {
         pub state: &'a str,
         pub email: Option<&'a str>,
+        pub signed_out: bool,
     }
     pub fn folders() -> Vec<(&'static str, std::path::PathBuf)> {
         Vec::new()
@@ -63,6 +64,8 @@ enum State {
     On,
     /// The person paused it (desk off).
     Paused,
+    /// Desk on, but the account signed this computer out: it needs a new sign-in.
+    SignedOut,
     /// No daemon, not signed in, or the relay is not reachable.
     Offline,
 }
@@ -73,7 +76,7 @@ impl State {
         match self {
             State::On => "on",
             State::Paused => "paused",
-            State::Offline => "offline",
+            State::SignedOut | State::Offline => "offline",
         }
     }
 }
@@ -92,6 +95,8 @@ struct Text {
     on: &'static str,
     paused: &'static str,
     offline: &'static str,
+    signed_out: &'static str,
+    sign_in: &'static str,
     open_chat: &'static str,
     open_folder: &'static str,
     pause: &'static str,
@@ -108,6 +113,8 @@ fn text() -> Text {
             on: "켜짐 · 레드롭 챗에 연결됨",
             paused: "잠시 멈춤",
             offline: "연결 안 됨",
+            signed_out: "로그인 필요",
+            sign_in: "다시 로그인",
             open_chat: "레드롭 챗 열기",
             open_folder: "연결된 폴더 열기",
             pause: "잠시 멈춤",
@@ -120,6 +127,8 @@ fn text() -> Text {
             on: "On · connected to Redrob Chat",
             paused: "Paused",
             offline: "Not connected",
+            signed_out: "Sign-in needed",
+            sign_in: "Sign in again",
             open_chat: "Open Redrob Chat",
             open_folder: "Open the shared folder",
             pause: "Pause",
@@ -133,6 +142,7 @@ fn label(t: &Text, state: State) -> &'static str {
     match state {
         State::On => t.on,
         State::Paused => t.paused,
+        State::SignedOut => t.signed_out,
         State::Offline => t.offline,
     }
 }
@@ -166,6 +176,8 @@ fn read_status() -> (State, Option<String>) {
         State::Paused
     } else if flag("signedIn") && flag("connected") {
         State::On
+    } else if !flag("signedIn") {
+        State::SignedOut
     } else {
         State::Offline
     };
@@ -200,6 +212,18 @@ fn start_daemon() -> Option<engine::Record> {
         }
     }
     None
+}
+
+/// Sign in again: `redrob drive setup` asks the engine for a sign-in and opens it in the browser.
+fn sign_in() {
+    let mut command = std::process::Command::new(redrob_bin());
+    command.args(["drive", "setup"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let _ = command.spawn();
 }
 
 /// Pause (`false`) or resume (`true`) the connection: `POST /desk/enable`.
@@ -483,11 +507,15 @@ fn main() {
                         let _ = tray.set_tooltip(Some(format!("{} · {}", t.name, label(&t, state))));
                     }
                     status_item.set_text(label(&t, state));
-                    toggle.set_text(if state == State::On { t.pause } else { t.resume });
+                    toggle.set_text(match state {
+                        State::On => t.pause,
+                        State::SignedOut => t.sign_in,
+                        _ => t.resume,
+                    });
                 }
                 if let Some(popup) = popup.as_ref().filter(|p| p.visible()) {
                     // Every poll, so new file events show while it is open.
-                    popup.render(&popup::Facts { state: state.key(), email: email.as_deref() });
+                    popup.render(&popup::Facts { state: state.key(), email: email.as_deref(), signed_out: state == State::SignedOut });
                 }
             }
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
@@ -502,7 +530,7 @@ fn main() {
                     popup = make_popup(target);
                 }
                 if let Some(popup) = popup.as_mut() {
-                    popup.toggle(rect, &popup::Facts { state: state.key(), email: email.as_deref() });
+                    popup.toggle(rect, &popup::Facts { state: state.key(), email: email.as_deref(), signed_out: state == State::SignedOut });
                 } else if !cfg!(target_os = "macos") {
                     let _ = open::that_detached(&chat);
                 }
@@ -515,12 +543,16 @@ fn main() {
             Event::UserEvent(UserEvent::Popup(message)) => {
                 let Some(popup) = popup.as_mut() else { return };
                 match message.as_str() {
-                    "ready" => popup.render(&popup::Facts { state: state.key(), email: email.as_deref() }),
+                    "ready" => popup.render(&popup::Facts { state: state.key(), email: email.as_deref(), signed_out: state == State::SignedOut }),
                     "chat" => {
                         popup.hide();
                         let _ = open::that_detached(&chat);
                     }
                     "hide" => popup.hide(),
+                    "login" => {
+                        popup.hide();
+                        sign_in();
+                    }
                     other => {
                         let folder = other.strip_prefix("folder:").and_then(|n| n.parse::<usize>().ok()).and_then(|n| popup::folders().into_iter().nth(n));
                         if let Some((_, dir)) = folder {
@@ -538,7 +570,11 @@ fn main() {
                         let _ = open::that_detached(home);
                     }
                 } else if &event.id == toggle.id() {
-                    flip(state != State::On);
+                    if state == State::SignedOut {
+                        sign_in();
+                    } else {
+                        flip(state != State::On);
+                    }
                 } else if &event.id == close.id() {
                     if let Some(file) = pid_file() {
                         let _ = std::fs::remove_file(file);

@@ -219,6 +219,9 @@ export class DeskService {
         else await this.tokens().delete("email")
         this.log.info("signed in")
         await this.reconcile()
+        // A relay that kept running after its old token was refused is in backoff: connect now.
+        this.relay?.kick()
+        this.extension?.kick()
       })
       .catch((error: unknown) => {
         if (!abort.signal.aborted)
