@@ -13,11 +13,14 @@
  * Finding a folder by name only returns folder paths (no contents) from the allowed folders and the
  * usual places (Desktop, Documents, Downloads); reading what is inside still needs the folder allowed.
  */
+import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import type { Dirent } from "node:fs"
 import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
-import { deskHome } from "./settings"
+import { promisify } from "node:util"
+import { autoPairWeb, deskHome } from "./settings"
 
 /** One piece of a file: at most this many bytes, which is also the default. */
 export const FILE_CHUNK_BYTES = 512 * 1024
@@ -55,16 +58,22 @@ function normalize(value: unknown): string | undefined {
   return path.resolve(trimmed)
 }
 
-/** The allowed folders, resolved; missing ones drop out. */
+/**
+ * The allowed folders, resolved; missing ones drop out. On a Redrob Drive (set up with `redrob drive
+ * setup`, which also turns `autoPairWeb` on) the home folder is always in: Redrob Desktop rewrites
+ * `folders.json` with its own list whenever it starts, which used to drop Drive's home folder and
+ * leave only Desktop's inbox, so the chat could not read the 바탕화면 at all.
+ */
 export async function allowedFolders(): Promise<string[]> {
   let value: unknown
   try {
     value = JSON.parse(await readFile(path.join(deskDir(), "folders.json"), "utf8"))
   } catch {
-    return []
+    value = undefined
   }
-  const list = (value as { folders?: unknown } | null)?.folders
-  if (!Array.isArray(list)) return []
+  const stored = (value as { folders?: unknown } | null)?.folders
+  const list: unknown[] = Array.isArray(stored) ? [...stored] : []
+  if (await autoPairWeb()) list.unshift(deskHome())
   const out: string[] = []
   for (const entry of list) {
     const folder = normalize(entry)
@@ -82,19 +91,86 @@ function within(real: string, root: string): boolean {
 
 const insideAny = (real: string, roots: string[]) => roots.some((root) => within(real, root))
 
-/** The usual places a person keeps work, those that exist. */
-async function usualRoots(): Promise<string[]> {
+const comparable = (value: string) => value.normalize("NFC").toLowerCase().replace(/[\s_\-·.]+/g, "")
+
+/** The names people call the usual places by, in Korean and English (compared with `comparable`). */
+const PLACES: { key: string; names: string[]; shell: string }[] = [
+  { key: "Desktop", names: ["desktop", "바탕화면", "데스크톱", "데스크탑"], shell: "shell:Desktop" },
+  { key: "Documents", names: ["documents", "mydocuments", "문서", "내문서"], shell: "shell:Personal" },
+  { key: "Downloads", names: ["downloads", "다운로드"], shell: "shell:Downloads" },
+]
+
+const PLACES_MS = 60_000
+let placesCache: { until: number; places: Promise<Map<string, string>> } | undefined
+
+/**
+ * Where Windows really keeps a usual place. With OneDrive backup on, the 바탕화면 is
+ * `OneDrive\바탕 화면` (or another folder the person moved it to), while `~\Desktop` is left behind
+ * empty. The shell knows the real path; PowerShell prints it as UTF-8 so a Korean path survives
+ * (`reg query` prints in the console code page). Kept for a minute.
+ */
+function windowsPlaces(): Promise<Map<string, string>> {
+  if (process.platform !== "win32") return Promise.resolve(new Map())
+  if (placesCache && placesCache.until > Date.now()) return placesCache.places
+  const script =
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $s=New-Object -ComObject Shell.Application; " +
+    PLACES.map((p) => `'${p.key}='+$s.Namespace('${p.shell}').Self.Path`).join("; ")
+  const places = promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    windowsHide: true,
+    timeout: 5_000,
+    encoding: "utf8",
+  }).then(
+    (r) => {
+      const out = new Map<string, string>()
+      for (const line of r.stdout.split(/\r?\n/)) {
+        const [key, ...rest] = line.trim().split("=")
+        const value = rest.join("=")
+        if (key && value && path.isAbsolute(value)) out.set(key, value)
+      }
+      return out
+    },
+    () => new Map<string, string>(),
+  )
+  placesCache = { until: Date.now() + PLACES_MS, places }
+  return places
+}
+
+/** The usual places a person keeps work, those that exist, each with the names people call it. */
+async function usualRoots(): Promise<{ path: string; names: string[] }[]> {
   const home = homedir()
-  const names = ["Desktop", "Documents", "Downloads", "바탕화면", "바탕 화면", "문서", "다운로드", "OneDrive"]
-  const out: string[] = []
-  for (const name of names) {
-    const real = await realpath(path.join(home, name)).catch(() => undefined)
-    if (real && !out.includes(real) && (await stat(real).then((s) => s.isDirectory(), () => false))) out.push(real)
+  const real = await windowsPlaces()
+  const candidates: { path: string; names: string[] }[] = []
+  for (const place of PLACES) {
+    const known = real.get(place.key)
+    // The old `~\Desktop` left behind after a move is not the 바탕화면, so it is not offered as one.
+    candidates.push({ path: known ?? path.join(home, place.key), names: place.names })
+  }
+  for (const name of ["바탕화면", "바탕 화면", "문서", "다운로드", "OneDrive"]) candidates.push({ path: path.join(home, name), names: [] })
+  const out: { path: string; names: string[] }[] = []
+  for (const candidate of candidates) {
+    const resolved = await realpath(candidate.path).catch(() => undefined)
+    if (!resolved || out.some((o) => o.path === resolved)) continue
+    if (await stat(resolved).then((s) => s.isDirectory(), () => false)) out.push({ path: resolved, names: candidate.names })
   }
   return out
 }
+/**
+ * A folder entry as a file or a folder. On Windows the OneDrive folder and its cloud files are
+ * reparse points, which Node reports as links, so they used to be left out (and the OneDrive 바탕화면
+ * with them). A link that resolves to itself is such a placeholder and counts; a real link or
+ * junction pointing elsewhere (`Application Data`, `My Documents`) is still left out.
+ */
+async function kindOf(dir: string, entry: Dirent): Promise<"file" | "folder" | undefined> {
+  if (entry.isDirectory()) return "folder"
+  if (entry.isFile()) return "file"
+  if (!entry.isSymbolicLink()) return undefined
+  const child = path.join(dir, entry.name)
+  const real = await realpath(child).catch(() => undefined)
+  if (!real || real.toLowerCase() !== child.toLowerCase()) return undefined
+  const s = await stat(child).catch(() => undefined)
+  return s?.isDirectory() ? "folder" : s?.isFile() ? "file" : undefined
+}
 
-const comparable = (value: string) => value.normalize("NFC").toLowerCase().replace(/[\s_\-·.]+/g, "")
 const skipped = (name: string) =>
   name.startsWith(".") || name === "node_modules" || name === "$RECYCLE.BIN" || name === "Library"
 
@@ -121,14 +197,22 @@ export async function findFolders(name: unknown): Promise<{ folders: { path: str
   if (typeof name !== "string" || !comparable(name)) throw new FilesError(400, "bad_name")
   const wanted = comparable(name)
   const allowed = await allowedFolders()
-  const roots = [...allowed, ...(await usualRoots()).filter((r) => !insideAny(r, allowed))]
+  const usual = await usualRoots()
   const found: { path: string; allowed: boolean; exact: boolean }[] = []
   const seen = new Set<string>()
+  // "바탕화면" or "Desktop" is the usual place itself, wherever Windows keeps it.
+  for (const place of usual) {
+    if (!place.names.includes(wanted)) continue
+    found.push({ path: place.path, allowed: insideAny(place.path, allowed), exact: true })
+    seen.add(place.path)
+  }
+  const roots = [...allowed, ...usual.map((u) => u.path).filter((r) => !insideAny(r, allowed))]
   const deadline = Date.now() + FIND_BUDGET_MS
   let visited = 0
   // Breadth first, so a near folder is found before the budget runs out.
   let level = roots.map((root) => ({ dir: root, depth: 0 }))
   for (const root of roots) {
+    if (seen.has(root)) continue
     if (comparable(path.basename(root)).includes(wanted)) {
       found.push({ path: root, allowed: insideAny(root, allowed), exact: comparable(path.basename(root)) === wanted })
       seen.add(root)
@@ -140,7 +224,7 @@ export async function findFolders(name: unknown): Promise<{ folders: { path: str
       if (visited++ >= FIND_MAX_DIRS || Date.now() >= deadline) break
       const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
       for (const entry of entries) {
-        if (!entry.isDirectory() || skipped(entry.name)) continue
+        if (skipped(entry.name) || (await kindOf(dir, entry)) !== "folder") continue
         const child = path.join(dir, entry.name)
         if (seen.has(child)) continue
         seen.add(child)
@@ -231,15 +315,16 @@ export async function listFolder(folder: unknown, device?: string): Promise<{ pa
   const entries: ListEntry[] = []
   for (const entry of await readdir(real, { withFileTypes: true })) {
     if (entry.name.startsWith(".") || entries.length >= LIST_MAX_ENTRIES) continue
-    if (!entry.isDirectory() && !entry.isFile()) continue
+    const kind = await kindOf(real, entry)
+    if (!kind) continue
     const child = path.join(real, entry.name)
     const s = await stat(child).catch(() => undefined)
     if (!s) continue
     entries.push({
       name: entry.name,
       path: child,
-      kind: entry.isDirectory() ? "folder" : "file",
-      size: entry.isDirectory() ? 0 : s.size,
+      kind,
+      size: kind === "folder" ? 0 : s.size,
       modified: Math.round(s.mtimeMs),
     })
   }
