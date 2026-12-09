@@ -66,6 +66,7 @@ pub struct Popup {
     window: Window,
     webview: WebView,
     hidden_at: Option<Instant>,
+    shown_at: Option<Instant>,
 }
 
 impl Popup {
@@ -91,11 +92,18 @@ impl Popup {
             .with_ipc_handler(move |request| on_message(request.body().clone()))
             .build(&window)
             .ok()?;
-        Some(Self { window, webview, hidden_at: None })
+        Some(Self { window, webview, hidden_at: None, shown_at: None })
     }
 
     pub fn visible(&self) -> bool {
         self.window.is_visible()
+    }
+
+    /// The page asked to close (Escape, or its blur): not in the moment it is opening.
+    pub fn page_hide(&mut self) {
+        if !self.shown_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
+            self.hide();
+        }
     }
 
     pub fn hide(&mut self) {
@@ -119,12 +127,18 @@ impl Popup {
         self.render(facts);
         self.window.set_visible(true);
         self.window.set_focus();
+        self.shown_at = Some(Instant::now());
     }
 
     /// The window lost the focus. That is also what Windows says when a click inside the popup
     /// hands the focus to the web view, so close only when the page does not have it either, a
     /// moment later. (When the page had it, its own blur closes the popup: assets/popup.html.)
     pub fn focus_lost(&self) {
+        // Windows may not hand a tray app the focus at once; the focus it loses while opening is
+        // not a click elsewhere, and closing on it made a click on the icon look like nothing.
+        if self.shown_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
+            return;
+        }
         let _ = self.webview.evaluate_script("setTimeout(() => { if (!document.hasFocus()) post('hide') }, 150)");
     }
 
@@ -134,12 +148,25 @@ impl Popup {
 
     /// Next to the icon: above a bottom taskbar, below a top menu bar, inside the screen.
     fn place(&self, icon: tray_icon::Rect) {
-        let scale = self.window.scale_factor();
-        let (w, h) = (WIDTH * scale, HEIGHT * scale);
-        let gap = 8.0 * scale;
         let (ix, iy) = (icon.position.x, icon.position.y);
         let (iw, ih) = (f64::from(icon.size.width), f64::from(icon.size.height));
-        let monitor = self.window.current_monitor().or_else(|| self.window.primary_monitor());
+        // The screen the icon is on: with several screens the hidden window's own screen can be
+        // another one, and the popup then opened out of sight.
+        let inside = |m: &tao::monitor::MonitorHandle| {
+            let (p, s) = (m.position(), m.size());
+            ix >= f64::from(p.x) && ix < f64::from(p.x) + f64::from(s.width) && iy >= f64::from(p.y) && iy < f64::from(p.y) + f64::from(s.height)
+        };
+        let monitor = self
+            .window
+            .available_monitors()
+            .find(inside)
+            .or_else(|| self.window.current_monitor())
+            .or_else(|| self.window.primary_monitor());
+        let scale = monitor.as_ref().map_or_else(|| self.window.scale_factor(), tao::monitor::MonitorHandle::scale_factor);
+        let (w, h) = (WIDTH * scale, HEIGHT * scale);
+        let gap = 8.0 * scale;
+        // Sized for that screen too, before it moves there.
+        self.window.set_inner_size(tao::dpi::PhysicalSize::new(w, h));
         let (mx, my, mw, mh) = monitor.map_or((0.0, 0.0, 1920.0 * scale, 1080.0 * scale), |m| {
             (f64::from(m.position().x), f64::from(m.position().y), f64::from(m.size().width), f64::from(m.size().height))
         });
