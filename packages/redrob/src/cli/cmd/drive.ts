@@ -24,6 +24,7 @@ import * as Autostart from "@/daemon/autostart"
 import * as Tray from "@/daemon/tray"
 import { setAllowedFolders, allowedFolders } from "@/desk/files"
 import { setAutoPairWeb } from "@/desk/settings"
+import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import open from "open"
 
@@ -40,6 +41,20 @@ type Status = {
 function fail(text: string): void {
   UI.println(`${UI.Style.TEXT_DANGER}${text}${UI.Style.TEXT_NORMAL}`)
   process.exitCode = 1
+}
+
+/**
+ * Open the sign-in page in the default browser. On Windows the `open` package did not open it when
+ * setup ran without a console (from the installer or the tray), so the shell's URL handler opens it.
+ */
+async function openPage(url: string): Promise<void> {
+  if (process.platform === "win32") {
+    spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], { detached: true, stdio: "ignore", windowsHide: true })
+      .on("error", () => undefined)
+      .unref()
+    return
+  }
+  await open(url).catch(() => undefined)
 }
 
 function dim(text: string): void {
@@ -138,7 +153,7 @@ const SetupCommand = cmd({
     UI.println("Opening your browser to finish setup in Redrob Chat.")
     UI.println(`  if it does not open, go to ${login.verificationUriComplete}`)
     UI.println(`  and confirm the code ${UI.Style.TEXT_SUCCESS_BOLD}${login.userCode}${UI.Style.TEXT_NORMAL}`)
-    await open(login.verificationUriComplete).catch(() => undefined)
+    await openPage(login.verificationUriComplete)
   },
 })
 
