@@ -144,6 +144,7 @@ export async function finishDeviceLogin(issuer: string, device: DeviceAuthorizat
 export type TokenStore = {
   get(key: string): Promise<string | undefined>
   set(key: string, value: string): Promise<void>
+  delete(key: string): Promise<void>
 }
 
 /** Access tokens closer than this to expiry are not used. */
@@ -234,7 +235,18 @@ export class AccessTokens {
           refresh_token: stored,
           client_id: CLIENT_ID,
         })
-        if (!result.ok) throw oauthError(result.body, result.status)
+        if (!result.ok) {
+          const error = oauthError(result.body, result.status)
+          // The account no longer accepts this token (signed out on every device, revoked): forget
+          // it, so the status says signed out and Redrob Drive's tray offers to sign in again,
+          // instead of "signed in" with a relay that never connects. Only if no new sign-in
+          // replaced it meanwhile.
+          if (error.code === "invalid_grant" && (await this.store.get("refreshToken")) === stored) {
+            await this.store.delete("refreshToken")
+            await this.store.delete("email")
+          }
+          throw error
+        }
         const next = tokens(result.body, Date.now())
         if (next.refreshToken) await this.store.set("refreshToken", next.refreshToken)
         if (next.email) await this.store.set("email", next.email)

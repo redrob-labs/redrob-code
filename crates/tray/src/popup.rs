@@ -27,6 +27,8 @@ const RECENT: usize = 3;
 pub struct Facts<'a> {
     pub state: &'a str,
     pub email: Option<&'a str>,
+    /// The account signed this computer out: the button signs in instead of opening the chat.
+    pub signed_out: bool,
 }
 
 /// The four usual folders, in the order the page draws them: `(key, path)`.
@@ -153,6 +155,7 @@ impl Popup {
         let data = serde_json::json!({
             "state": facts.state,
             "email": facts.email,
+            "signedOut": facts.signed_out,
             "folders": folders,
             "recent": recent(),
         });
