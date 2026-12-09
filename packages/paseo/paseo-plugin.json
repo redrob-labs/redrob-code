@@ -1,0 +1,9 @@
+{
+  "id": "redrob",
+  "name": "Redrob Code",
+  "description": "Adds Redrob Code as an agent provider, with models billed to your Redrob console workspace",
+  "icon": "icon.png",
+  "requirements": {
+    "paseo": ">=0.19.0"
+  }
+}
