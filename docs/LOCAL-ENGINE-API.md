@@ -21,15 +21,12 @@ existed.
   `tool`, `worktree`, `session` and `resource` and nothing else
   (`packages/redrob/src/server/routes/instance/httpapi/groups/experimental.ts:91-101`).
   The string `external` does not appear anywhere under `packages/redrob/src/server`.
-- `redrob-shape` ranks a LOCAL transport at `http://127.0.0.1:4096` and health-probes
-  it, but its sidecar rejects any non-HTTPS base URL, so that transport cannot carry a
-  request even when the probe succeeds.
 - `redrob-office` compiles this engine from source at release time and ships it inside
   its installer, with a packaging guard that refuses to build without it — and never
   calls it.
 
-The products that DO drive the engine successfully (`redrob-cowork`, `redrob-cad`)
-drive its own session API. The ones that tried to give the engine an OpenAI face are
+The products that DO drive the engine successfully (`redrob-cowork`)
+drives its own session API. The ones that tried to give the engine an OpenAI face are
 the ones that are broken. That is the signal this design follows: serve the OpenAI
 face for real, at one stable path, and stop pretending the session API is one.
 
@@ -214,12 +211,12 @@ Attached apps are counted. `POST /api/clients {app, pid}` attaches, `POST
 for you), `DELETE /api/clients/:id` detaches, `GET /api/clients` lists them with `idleForMs` and
 the daemon's `idleExitAfterMs`. A registered daemon exits once nobody has needed it for
 `--idle-exit` minutes (default 10; 0 keeps it up): no app attached, no request in flight, and no
-authorized request since -- so an app that only calls the API (the Rust apps: Shape, Canvas,
+authorized request since -- so an app that only calls the API (the Rust apps: Canvas,
 Recall, through `redrob-engine-client`) keeps it alive by using it, and it never leaves under a
 request still being answered. Status polls (`/api/health`, `/api/clients`) do not count: the
 launcher's engine card asks every few seconds. It also exits when another daemon has taken over
 the record. `redrob acp --attach` makes the ACP face a thin client of the daemon instead of an
-engine of its own, so ACP hosts (Design, Cut, CAD, Browser) share the one process too.
+engine of its own, so ACP hosts (Design, Cut, Browser) share the one process too.
 
 Per-product processes were considered and rejected: with local inference, N processes
 means the same weights loaded N times, which defeats the reason for doing this.
@@ -254,7 +251,7 @@ binary (not on `PATH`, no `REDROB_BIN`) is the "engine not installed" case: the 
 and point at the launcher or the Code install, never fall back to calling a provider directly --
 two paths would mean the user cannot tell whether masking applied. The Rust crate
 `redrob-engine-client` (`crates/engine-client` in this repository, pinned by apps as a git
-dependency on the engine tag they target) wraps all of this for Shape, Canvas, Recall and
+dependency on the engine tag they target) wraps all of this for Canvas, Recall and
 the launcher.
 
 That file is the auth boundary — it carries the Basic secret. It is per-user by
@@ -304,9 +301,8 @@ nothing is written to the user's config. Full contract, payloads and SDK/Rust ex
 | redrob-browser                             | point `sidecar_client.cc:592` at `/v1/chat/completions`; its host-owned tool loop already matches the contract               |
 | redrob-office                              | drop the bundled binary and the packaging guard; point the engine route at the local daemon; keep its editor-owned tool loop |
 | redrob-cowork                              | drop the download-and-stage step and the duplicate alias copy; keep driving the session API for agent work                   |
-| redrob-shape                               | either pass the local base URL and allow loopback HTTP in its sidecar, or delete the LOCAL transport that cannot work        |
 | redrob-canvas, redrob-recall | optional: switching from the Console to the local daemon buys them one shared login                                          |
-| redrob-extension, redrob-cad               | unchanged; they want engine-owned tools and the session API already serves that                                              |
+| redrob-extension                           | unchanged; they want engine-owned tools and the session API already serves that                                              |
 
 ## Open items
 

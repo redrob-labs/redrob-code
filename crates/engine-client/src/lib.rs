@@ -230,9 +230,6 @@ pub fn connect_or_start(idle_exit_minutes: u32) -> Result<Record, String> {
     connect_or_start_as("launcher", idle_exit_minutes)
 }
 
-/// [`connect_or_start`], naming the app that asked (`REDROB_APP` on the `redrob service start`
-/// call; the daemon itself serves every app, so per-request labels go on the request as
-
 /// `redrob` as a child that opens no console window on Windows (`CREATE_NO_WINDOW`). An app is a
 /// windowed program with no console, so without it each call opened a Windows Terminal window for
 /// a few seconds (seen on Windows 11 at the desktop's first start, while the daemon was down).
@@ -247,6 +244,8 @@ fn hidden(bin: &Path) -> Command {
     command
 }
 
+/// [`connect_or_start`], naming the app that asked (`REDROB_APP` on the `redrob service start`
+/// call; the daemon itself serves every app, so per-request labels go on the request as
 /// `x-redrob-app`, see [`app_headers`]).
 pub fn connect_or_start_as(app: &str, idle_exit_minutes: u32) -> Result<Record, String> {
     if let Some(record) = current() {

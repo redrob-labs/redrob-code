@@ -1,7 +1,7 @@
 # Local harness backends, for every product at once
 
 How Codex and Claude Code become an option in *all* Redrob products — office,
-cowork, browser, design, extension, canvas, recall, cad, shape — from one
+cowork, browser, design, extension, canvas, recall — from one
 implementation in this engine, rather than ten adapters in ten repositories.
 
 Companion documents: `docs/PROVIDER-AUTH.md` (what each vendor permits, and why we
@@ -44,7 +44,7 @@ codex exec  /  claude -p          subprocess; holds its OWN credential
         ▲
   POST /v1/chat/completions       one receiving route
         ▲
-  office · cowork · browser · design · extension · canvas · recall · cad · shape
+  office · cowork · browser · design · extension · canvas · recall
 ```
 
 Models then select a backend by id — `codex/<model>`, `claude-code/<model>` — which
@@ -75,7 +75,7 @@ product's ordinary AI use: rewrite this paragraph, summarise this sheet, answer
 this question. It maps cleanly onto `/v1/chat/completions` and needs no per-product
 code.
 
-**Agent tier — cowork, code, cad.** The harness runs a real agent loop against a
+**Agent tier — cowork, code.** The harness runs a real agent loop against a
 workspace. chat-completions cannot express this, because that contract's rule is
 "tools present → the caller owns them", and here the *runtime* owns the loop. This
 needs ACP or a session surface, and it is separate work. Do not let it block the
@@ -123,7 +123,7 @@ chat tier:
   and OpenAI's own IDE surfaces run on it. The one thing MCP cannot give us is a tool
   whose implementation lives in our own process memory. When Office genuinely needs
   that, budget for re-porting `dynamicTools` at least once.
-- **Engine-owned tools** — cowork, cad, extension, design. Under a harness backend
+- **Engine-owned tools** — cowork, extension, design. Under a harness backend
   the engine's own tools are not in the loop at all. That is the agent tier's
   problem to solve.
 
@@ -238,7 +238,7 @@ provider key and treats the engine's `auth.json` as the single source of truth.
 6. **Verify against real binaries.** Neither runtime is installed on the build
    host, so the live path — a real subscription actually paying for a turn — is
    unproven until someone runs it on a machine with `codex` and `claude` signed in.
-7. **Then the agent tier**, for cowork, code and cad, over ACP.
+7. **Then the agent tier**, for cowork and code, over ACP.
 
 One thing to carry forward rather than discover later: Anthropic has announced, then
 paused, a change moving third-party subscription usage onto a capped monthly credit,
