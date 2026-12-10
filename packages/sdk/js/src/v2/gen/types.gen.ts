@@ -2026,6 +2026,7 @@ export type McpRemoteConfig = {
    */
   oauth?: McpOAuthConfig | false
   timeout?: number
+  pool?: boolean
 }
 
 /**
