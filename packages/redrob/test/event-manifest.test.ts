@@ -9,7 +9,7 @@ describe("public event manifest", () => {
     expect(EventManifest.Definitions).toBe(SchemaEventManifest.Definitions)
     expect(EventManifest.Latest).toBe(SchemaEventManifest.Latest)
     expect(EventManifest.Durable).toBe(SchemaEventManifest.Durable)
-    expect(EventManifest.Latest.size).toBe(92)
+    expect(EventManifest.Latest.size).toBe(94)
     expect(EventManifest.Latest.has("session.next.attachment")).toBe(true)
     expect(EventManifest.Latest.get("session.next.step.ended")).toBe(SessionEvent.Step.Ended)
     expect(EventManifest.Latest.get("todo.updated")).toBe(Todo.Event.Updated)
@@ -22,6 +22,10 @@ describe("public event manifest", () => {
     expect(EventManifest.Latest.has("browser.request.asked")).toBe(true)
     expect(EventManifest.Latest.has("browser.request.answered")).toBe(true)
     expect(EventManifest.Latest.has("browser.request.refused")).toBe(true)
+    // The routine engine's one event (40a32d8719).
+    expect(EventManifest.Latest.has("routine.updated")).toBe(true)
+    // `/goal`'s state (session/goal.ts).
+    expect(EventManifest.Latest.has("session.goal.updated")).toBe(true)
   })
 
   test("contains only the current step settlement versions", () => {

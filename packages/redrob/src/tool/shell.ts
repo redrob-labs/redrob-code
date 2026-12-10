@@ -1,4 +1,4 @@
-import { Effect, Stream } from "effect"
+import { Effect, Scope, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -21,6 +21,8 @@ import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { ShellPrompt, type Parameters } from "./shell/prompt"
 import { BashArity } from "@/permission/arity"
+import { BackgroundJob } from "@/background/job"
+import type { TaskPromptOps } from "./task"
 
 export { Parameters } from "./shell/prompt"
 
@@ -327,12 +329,16 @@ const ask = Effect.fn("ShellTool.ask")(function* (ctx: Tool.Context, scan: Scan,
 
 function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv) {
   if (process.platform === "win32" && Shell.ps(shell)) {
-    return ChildProcess.make(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", Shell.utf8(shell, command)], {
-      cwd,
-      env,
-      stdin: "ignore",
-      detached: false,
-    })
+    return ChildProcess.make(
+      shell,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", Shell.utf8(shell, command)],
+      {
+        cwd,
+        env,
+        stdin: "ignore",
+        detached: false,
+      },
+    )
   }
 
   return ChildProcess.make(Shell.utf8(shell, command), [], {
@@ -380,6 +386,49 @@ export const ShellTool = Tool.define(
     const plugin = yield* Plugin.Service
     const flags = yield* RuntimeFlags.Service
     const defaultTimeoutMs = flags.bashDefaultTimeoutMs ?? 2 * 60 * 1000
+    const background = yield* BackgroundJob.Service
+    const scope = yield* Scope.Scope
+
+    // Wakes the session with the result of a command that moved to the background, the way a background task does.
+    const notify = Effect.fn("ShellTool.notify")(function* (
+      id: string,
+      command: string,
+      ctx: Tool.Context,
+      result: (status: "completed" | "error" | "cancelled") => Effect.Effect<string>,
+    ) {
+      const ops = ctx.extra?.promptOps as TaskPromptOps | undefined
+      if (!ops) return
+      yield* background.wait({ id }).pipe(
+        Effect.flatMap((waited) => {
+          const status = waited.info?.status
+          if (status !== "completed" && status !== "error" && status !== "cancelled") return Effect.void
+          return result(status).pipe(
+            Effect.flatMap((text) =>
+              ops.prompt({
+                sessionID: ctx.sessionID,
+                agent: ctx.agent,
+                parts: [
+                  {
+                    type: "text",
+                    synthetic: true,
+                    text: [
+                      `<shell id="${id}" state="${status}">`,
+                      `<summary>Background command finished: ${command}</summary>`,
+                      "<shell_result>",
+                      status === "error" ? (waited.info?.error ?? text) : text,
+                      "</shell_result>",
+                      "</shell>",
+                    ].join("\n"),
+                  },
+                ],
+              }),
+            ),
+          )
+        }),
+        Effect.ignore,
+        Effect.forkIn(scope, { startImmediately: true }),
+      )
+    })
 
     const cygpath = Effect.fn("ShellTool.cygpath")(function* (shell: string, text: string) {
       const lines = yield* spawner
@@ -468,6 +517,8 @@ export const ShellTool = Tool.define(
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
+        /** Return at once and report when done; `timeout` then stops the command instead (upstream #63699). */
+        background?: boolean
       },
       ctx: Tool.Context,
     ) {
@@ -480,7 +531,6 @@ export const ShellTool = Tool.define(
       let file = ""
       let sink: ReturnType<typeof createWriteStream> | undefined
       let cut = false
-      let expired = false
       let aborted = false
 
       const closeSink = Effect.fnUntraced(function* () {
@@ -514,110 +564,159 @@ export const ShellTool = Tool.define(
         },
       })
 
-      const code: number | null = yield* Effect.scoped(
-        Effect.gen(function* () {
-          yield* Effect.addFinalizer(closeSink)
-          const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
+      // The process runs as a background job, so a timeout can hand it to the background instead of killing it
+      // (upstream opencode #63024, #63699). The job's scope owns the process: cancelling the job, removing the
+      // session or stopping the engine kills it.
+      let code = null as number | null
+      const job = yield* background.start({
+        type: "shell",
+        title: input.command,
+        metadata: { parentSessionId: ctx.sessionID, command: input.command },
+        run: Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(closeSink)
+            const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
 
-          yield* Effect.forkScoped(
-            Stream.runForEach(Stream.map(handle.all, Shell.decoder()), (chunk) => {
-              const size = Buffer.byteLength(chunk, "utf-8")
-              list.push({ text: chunk, size })
-              used += size
-              while (used > keep && list.length > 1) {
-                const item = list.shift()
-                if (!item) break
-                used -= item.size
-                cut = true
-              }
-
-              last = preview(last + chunk)
-
-              if (file) {
-                sink?.write(chunk)
-              } else {
-                full += chunk
-                if (Buffer.byteLength(full, "utf-8") > limits.maxBytes) {
-                  return trunc.write(full).pipe(
-                    Effect.andThen((next) =>
-                      Effect.sync(() => {
-                        file = next
-                        cut = true
-                        sink = createWriteStream(next, { flags: "a" })
-                        full = ""
-                      }),
-                    ),
-                    Effect.andThen(
-                      ctx.metadata({
-                        metadata: {
-                          output: last,
-                        },
-                      }),
-                    ),
-                  )
+            yield* Effect.forkScoped(
+              Stream.runForEach(Stream.map(handle.all, Shell.decoder()), (chunk) => {
+                const size = Buffer.byteLength(chunk, "utf-8")
+                list.push({ text: chunk, size })
+                used += size
+                while (used > keep && list.length > 1) {
+                  const item = list.shift()
+                  if (!item) break
+                  used -= item.size
+                  cut = true
                 }
-              }
 
-              return ctx.metadata({
-                metadata: {
-                  output: last,
-                },
-              })
-            }),
-          )
+                last = preview(last + chunk)
 
-          const abort = Effect.callback<void>((resume) => {
-            if (ctx.abort.aborted) return resume(Effect.void)
-            const handler = () => resume(Effect.void)
-            ctx.abort.addEventListener("abort", handler, { once: true })
-            return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
-          })
+                if (file) {
+                  sink?.write(chunk)
+                } else {
+                  full += chunk
+                  if (Buffer.byteLength(full, "utf-8") > limits.maxBytes) return spill(true)
+                }
 
-          const timeout = Effect.sleep(`${input.timeout + 100} millis`)
+                return ctx.metadata({
+                  metadata: {
+                    output: last,
+                  },
+                })
+              }),
+            )
 
-          const exit = yield* Effect.raceAll([
-            handle.exitCode.pipe(Effect.map((code) => ({ kind: "exit" as const, code }))),
-            abort.pipe(Effect.map(() => ({ kind: "abort" as const, code: null }))),
-            timeout.pipe(Effect.map(() => ({ kind: "timeout" as const, code: null }))),
-          ])
+            code = yield* handle.exitCode.pipe(
+              Effect.onInterrupt(() => handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.ignore)),
+            )
+            return ""
+          }),
+        ),
+      })
 
-          if (exit.kind === "abort") {
-            aborted = true
-            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
-          }
-          if (exit.kind === "timeout") {
-            expired = true
-            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
-          }
+      // Moves the buffered output to a file and streams the rest there; `truncating` when it outgrew the limit.
+      const spill = Effect.fnUntraced(function* (truncating: boolean) {
+        if (file) return
+        const text = full
+        full = ""
+        const next = yield* trunc.write(text)
+        if (file) return
+        file = next
+        if (truncating) cut = true
+        sink = createWriteStream(next, { flags: "a" })
+        yield* ctx.metadata({ metadata: { output: last } })
+      })
 
-          return exit.kind === "exit" ? exit.code : null
-        }),
-      ).pipe(Effect.orDie)
+      const abort = Effect.callback<void>((resume) => {
+        if (ctx.abort.aborted) return resume(Effect.void)
+        const handler = () => resume(Effect.void)
+        ctx.abort.addEventListener("abort", handler, { once: true })
+        return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
+      })
 
-      const meta: string[] = []
-      if (expired) {
-        meta.push(
-          `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
+      if (input.background && input.timeout > 0) {
+        yield* Effect.sleep(`${input.timeout} millis`).pipe(
+          Effect.andThen(background.cancel(job.id)),
+          Effect.ignore,
+          Effect.forkIn(scope, { startImmediately: true }),
         )
       }
+
+      const exit = input.background
+        ? { kind: "started" as const, info: undefined }
+        : yield* Effect.raceAll([
+            background
+              .wait({ id: job.id })
+              .pipe(Effect.map((result) => ({ kind: "exit" as const, info: result.info }))),
+            abort.pipe(Effect.map(() => ({ kind: "abort" as const, info: undefined }))),
+            Effect.sleep(`${input.timeout + 100} millis`).pipe(
+              Effect.map(() => ({ kind: "timeout" as const, info: undefined })),
+            ),
+          ]).pipe(Effect.onInterrupt(() => background.cancel(job.id).pipe(Effect.ignore)))
+
+      if (exit.kind === "abort") {
+        aborted = true
+        yield* background.cancel(job.id)
+      }
+      if (exit.kind === "exit" && exit.info?.status === "error") {
+        return yield* Effect.die(new Error(exit.info.error ?? "Command failed"))
+      }
+
+      const render = Effect.fnUntraced(function* (meta: string[]) {
+        const raw = list.map((item) => item.text).join("")
+        const end = headTail(raw, limits.maxLines, limits.maxBytes)
+        if (end.cut) cut = true
+        if (!file && end.cut) {
+          file = yield* trunc.write(raw)
+        }
+
+        let output = end.text
+        if (!output) output = "(no output)"
+
+        if (cut && file) {
+          output = `...output truncated...\n\nFull output saved to: ${file}\n\n` + output
+        }
+
+        if (meta.length > 0) {
+          output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
+        }
+        return output
+      })
+
+      if (exit.kind === "timeout" || exit.kind === "started") {
+        yield* spill(false)
+        const output = yield* render([
+          exit.kind === "started"
+            ? `Command started in the background (job ID: ${job.id}).${input.timeout > 0 ? ` It is stopped after ${input.timeout} ms.` : ""}`
+            : `Command moved to the background (job ID: ${job.id}) after its timeout of ${input.timeout} ms. It is still running.`,
+          `Output is streaming to: ${file}`,
+          "You will be notified when it finishes. Do not start another copy while it is running.",
+        ])
+        yield* notify(job.id, input.command, ctx, (status) =>
+          render([
+            status === "cancelled"
+              ? `Command stopped after its timeout of ${input.timeout} ms.`
+              : `Command exited with code ${code ?? "unknown"}.`,
+            `Full output: ${file}`,
+          ]),
+        )
+        return {
+          title: input.command,
+          metadata: {
+            output: last || preview(output),
+            exit: null,
+            truncated: cut,
+            background: true,
+            jobId: job.id,
+            ...(file ? { outputPath: file } : {}),
+          },
+          output,
+        }
+      }
+
+      const meta: string[] = []
       if (aborted) meta.push("User aborted the command")
-      const raw = list.map((item) => item.text).join("")
-      const end = headTail(raw, limits.maxLines, limits.maxBytes)
-      if (end.cut) cut = true
-      if (!file && end.cut) {
-        file = yield* trunc.write(raw)
-      }
-
-      let output = end.text
-      if (!output) output = "(no output)"
-
-      if (cut && file) {
-        output = `...output truncated...\n\nFull output saved to: ${file}\n\n` + output
-      }
-
-      if (meta.length > 0) {
-        output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
-      }
+      const output = yield* render(meta)
       return {
         title: input.command,
         metadata: {
@@ -651,7 +750,8 @@ export const ShellTool = Tool.define(
               if (params.timeout !== undefined && params.timeout < 0) {
                 throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
               }
-              const timeout = params.timeout ?? defaultTimeoutMs
+              // A background command has no timeout unless one is given; then the timeout stops it.
+              const timeout = params.background ? (params.timeout ?? 0) : (params.timeout ?? defaultTimeoutMs)
               const ps = Shell.ps(shell)
               yield* Effect.scoped(
                 Effect.gen(function* () {
@@ -671,6 +771,7 @@ export const ShellTool = Tool.define(
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
+                  background: params.background === true,
                 },
                 ctx,
               )

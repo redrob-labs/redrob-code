@@ -67,6 +67,7 @@ function View(props: { api: TuiPluginApi }) {
                       <Match when={item.status === "failed"}>
                         <i>{item.error}</i>
                       </Match>
+                      <Match when={item.status === "connecting"}>{language.t("mcp.status.loading")}</Match>
                       <Match when={item.status === "disabled"}>{language.t("status.mcp.disabled.short")}</Match>
                       <Match when={item.status === "needs_auth"}>{language.t("status.mcp.needs_auth.short")}</Match>
                       <Match when={item.status === "needs_client_registration"}>

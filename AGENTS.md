@@ -54,9 +54,9 @@ Full detail in `docs/BRANCHING.md`.
 ## Verification
 
 - **Use the pinned bun.** `packageManager` names it, and the version matters more than it looks:
-  bun 1.3.14 fails a stale lockfile with `lockfile had changes, but lockfile is frozen`, while 1.4.2
-  prints `note: skipped 1 workspace listed in bun.lock but not on disk` and continues. A defect that
-  only the pinned version reports is invisible to anyone running a newer one.
+  bun 1.3.14 (the pin before 1.4.4) failed a stale lockfile with `lockfile had changes, but lockfile
+  is frozen`, while 1.4.2 printed `note: skipped 1 workspace listed in bun.lock but not on disk` and
+  continued. A defect that only the pinned version reports is invisible to anyone running a newer one.
 - `bun install --frozen-lockfile` is a real gate, not a formality. Delete a workspace and the
   lockfile must be regenerated in the same change.
 - The `pre-push` hook runs `bun typecheck` and asserts the bun version satisfies `^`packageManager``.

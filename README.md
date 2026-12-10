@@ -174,7 +174,7 @@ bun typecheck                # all packages
 cd packages/core && bun test # tests run per package, never from the repo root
 ```
 
-`bun@1.3.14` is required; the pre-push hook enforces it.
+`bun@1.4.4` is required; the pre-push hook enforces it.
 
 See [docs/BRANCHING.md](./docs/BRANCHING.md) for the branch model and how to open a pull
 request.

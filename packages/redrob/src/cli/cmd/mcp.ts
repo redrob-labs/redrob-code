@@ -151,6 +151,9 @@ export const McpListCommand = effectCmd({
         statusIcon = "✗"
         statusText = "needs client registration"
         hint = "\n    " + status.error
+      } else if (status.status === "connecting") {
+        statusIcon = "⋯"
+        statusText = "connecting"
       } else {
         statusIcon = "✗"
         statusText = "failed"
@@ -397,10 +400,7 @@ async function resolveConfigPath(baseDir: string, global = false) {
   const candidates = [path.join(baseDir, "redrob.json"), path.join(baseDir, "redrob.jsonc")]
 
   if (!global) {
-    candidates.push(
-      path.join(baseDir, ".redrob", "redrob.json"),
-      path.join(baseDir, ".redrob", "redrob.jsonc"),
-    )
+    candidates.push(path.join(baseDir, ".redrob", "redrob.json"), path.join(baseDir, ".redrob", "redrob.jsonc"))
   }
 
   for (const candidate of candidates) {

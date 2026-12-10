@@ -51,6 +51,7 @@ export function hints(template: string) {
 export const Default = {
   INIT: "init",
   REVIEW: "review",
+  GOAL: "goal",
 } as const
 
 export interface Interface {
@@ -105,7 +106,11 @@ export async function claudeCommands(directory: string, worktree: string): Promi
       const description =
         typeof data.description === "string" && data.description.trim()
           ? data.description.trim()
-          : template.split("\n")[0]?.replace(/^#+\s*/, "").trim().slice(0, 200) || undefined
+          : template
+              .split("\n")[0]
+              ?.replace(/^#+\s*/, "")
+              .trim()
+              .slice(0, 200) || undefined
       found.set(name, {
         name,
         ...(description ? { description } : {}),
@@ -151,6 +156,14 @@ const layer = Layer.effect(
         },
         subtask: true,
         hints: hints(PROMPT_REVIEW),
+      }
+      // Handled by SessionPrompt itself (session/goal.ts); the template is never sent.
+      commands[Default.GOAL] = {
+        name: Default.GOAL,
+        description: "keep working until a reviewer confirms the goal [pause|resume|clear]",
+        source: "command",
+        template: "$ARGUMENTS",
+        hints: ["$ARGUMENTS"],
       }
 
       for (const [name, command] of Object.entries(cfg.command ?? {})) {
