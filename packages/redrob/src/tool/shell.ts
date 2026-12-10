@@ -394,15 +394,15 @@ export const ShellTool = Tool.define(
       id: string,
       command: string,
       ctx: Tool.Context,
-      result: () => Effect.Effect<string>,
+      result: (status: "completed" | "error" | "cancelled") => Effect.Effect<string>,
     ) {
       const ops = ctx.extra?.promptOps as TaskPromptOps | undefined
       if (!ops) return
       yield* background.wait({ id }).pipe(
         Effect.flatMap((waited) => {
           const status = waited.info?.status
-          if (status !== "completed" && status !== "error") return Effect.void
-          return result().pipe(
+          if (status !== "completed" && status !== "error" && status !== "cancelled") return Effect.void
+          return result(status).pipe(
             Effect.flatMap((text) =>
               ops.prompt({
                 sessionID: ctx.sessionID,
@@ -517,6 +517,8 @@ export const ShellTool = Tool.define(
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
+        /** Return at once and report when done; `timeout` then stops the command instead (upstream #63699). */
+        background?: boolean
       },
       ctx: Tool.Context,
     ) {
@@ -632,13 +634,25 @@ export const ShellTool = Tool.define(
         return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
       })
 
-      const exit = yield* Effect.raceAll([
-        background.wait({ id: job.id }).pipe(Effect.map((result) => ({ kind: "exit" as const, info: result.info }))),
-        abort.pipe(Effect.map(() => ({ kind: "abort" as const, info: undefined }))),
-        Effect.sleep(`${input.timeout + 100} millis`).pipe(
-          Effect.map(() => ({ kind: "timeout" as const, info: undefined })),
-        ),
-      ]).pipe(Effect.onInterrupt(() => background.cancel(job.id).pipe(Effect.ignore)))
+      if (input.background && input.timeout > 0) {
+        yield* Effect.sleep(`${input.timeout} millis`).pipe(
+          Effect.andThen(background.cancel(job.id)),
+          Effect.ignore,
+          Effect.forkIn(scope, { startImmediately: true }),
+        )
+      }
+
+      const exit = input.background
+        ? { kind: "started" as const, info: undefined }
+        : yield* Effect.raceAll([
+            background
+              .wait({ id: job.id })
+              .pipe(Effect.map((result) => ({ kind: "exit" as const, info: result.info }))),
+            abort.pipe(Effect.map(() => ({ kind: "abort" as const, info: undefined }))),
+            Effect.sleep(`${input.timeout + 100} millis`).pipe(
+              Effect.map(() => ({ kind: "timeout" as const, info: undefined })),
+            ),
+          ]).pipe(Effect.onInterrupt(() => background.cancel(job.id).pipe(Effect.ignore)))
 
       if (exit.kind === "abort") {
         aborted = true
@@ -669,15 +683,22 @@ export const ShellTool = Tool.define(
         return output
       })
 
-      if (exit.kind === "timeout") {
+      if (exit.kind === "timeout" || exit.kind === "started") {
         yield* spill(false)
         const output = yield* render([
-          `Command moved to the background (job ID: ${job.id}) after its timeout of ${input.timeout} ms. It is still running.`,
+          exit.kind === "started"
+            ? `Command started in the background (job ID: ${job.id}).${input.timeout > 0 ? ` It is stopped after ${input.timeout} ms.` : ""}`
+            : `Command moved to the background (job ID: ${job.id}) after its timeout of ${input.timeout} ms. It is still running.`,
           `Output is streaming to: ${file}`,
           "You will be notified when it finishes. Do not start another copy while it is running.",
         ])
-        yield* notify(job.id, input.command, ctx, () =>
-          render([`Command exited with code ${code ?? "unknown"}.`, `Full output: ${file}`]),
+        yield* notify(job.id, input.command, ctx, (status) =>
+          render([
+            status === "cancelled"
+              ? `Command stopped after its timeout of ${input.timeout} ms.`
+              : `Command exited with code ${code ?? "unknown"}.`,
+            `Full output: ${file}`,
+          ]),
         )
         return {
           title: input.command,
@@ -729,7 +750,8 @@ export const ShellTool = Tool.define(
               if (params.timeout !== undefined && params.timeout < 0) {
                 throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
               }
-              const timeout = params.timeout ?? defaultTimeoutMs
+              // A background command has no timeout unless one is given; then the timeout stops it.
+              const timeout = params.background ? (params.timeout ?? 0) : (params.timeout ?? defaultTimeoutMs)
               const ps = Shell.ps(shell)
               yield* Effect.scoped(
                 Effect.gen(function* () {
@@ -749,6 +771,7 @@ export const ShellTool = Tool.define(
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
+                  background: params.background === true,
                 },
                 ctx,
               )

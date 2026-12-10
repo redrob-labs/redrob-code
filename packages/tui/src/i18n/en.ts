@@ -863,6 +863,16 @@ export const dict = {
   "mcp.status.disabled": "Disabled",
   "mcp.status.failed": "failed",
 
+  // Goal (/goal)
+  "goal.label.active": "goal",
+  "goal.label.paused": "goal paused",
+  "goal.label.complete": "goal met",
+  "goal.dialog.title": "Goal",
+  "goal.action.pause": "Pause",
+  "goal.action.resume": "Resume",
+  "goal.action.clear": "Clear",
+  "goal.failed.title": "Could not update the goal",
+
   // Plugin manager
   "loop.status": "Cycle {cycle} of at most {max}",
   "loop.start.title": "Start autopilot",

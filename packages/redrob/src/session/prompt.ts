@@ -10,7 +10,7 @@ import { Session } from "./session"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 
-import { type Tool as AITool, tool, jsonSchema } from "ai"
+import { type ModelMessage, type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionCompaction } from "./compaction"
 import { SystemPrompt } from "./system"
@@ -185,7 +185,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const background = yield* BackgroundJob.Service
     const { db } = database
-    const goals = new Map<SessionID, SessionGoal.State>()
+    const goals = yield* SessionGoal.Service
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
@@ -226,6 +226,31 @@ const layer = Layer.effect(
       })
     })
 
+    /**
+     * Until the next continuation restates the objective, a compacted history may not show it. Add the reminder near
+     * the tail, without storing it, so the cached prefix stays the same (upstream opencode #59437).
+     */
+    const remindGoal = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      msgs: SessionV1.WithParts[],
+      list: ModelMessage[],
+    ) {
+      const goal = yield* goals.get(sessionID)
+      if (goal?.status !== "active") return list
+      const block = SessionGoal.objectiveBlock(goal.objective)
+      const stated = msgs.some(
+        (msg) =>
+          msg.info.role === "user" && msg.parts.some((part) => part.type === "text" && part.text.includes(block)),
+      )
+      if (stated) return list
+      const at = list.at(-1)?.role === "user" ? list.length - 1 : list.length
+      return [
+        ...list.slice(0, at),
+        { role: "user" as const, content: SessionGoal.reminder(goal.objective) },
+        ...list.slice(at),
+      ]
+    })
+
     const goalToast = (goal: SessionGoal.State) =>
       events
         .publish(TuiEvent.ToastShow, {
@@ -241,11 +266,9 @@ const layer = Layer.effect(
       status: "paused" | "complete",
       reason: string,
     ) {
-      const goal = goals.get(sessionID)
+      const goal = yield* goals.get(sessionID)
       if (goal?.status !== "active") return
-      const next = { ...goal, status, reason }
-      goals.set(sessionID, next)
-      yield* goalToast(next)
+      yield* goalToast(yield* goals.set({ ...goal, status, reason }))
     })
 
     /**
@@ -258,7 +281,7 @@ const layer = Layer.effect(
       lastUser: SessionV1.User,
       lastAssistant: SessionV1.Assistant,
     ) {
-      const goal = goals.get(sessionID)
+      const goal = yield* goals.get(sessionID)
       if (goal?.status !== "active") return false
       if (lastAssistant.error) {
         yield* settleGoal(sessionID, "paused", "The session stopped on an error")
@@ -269,8 +292,8 @@ const layer = Layer.effect(
         (job) => job.status === "running" && job.metadata?.parentSessionId === sessionID,
       )
       if (waiting) return false
-      if (goal.rounds >= SessionGoal.MAX_ROUNDS) {
-        yield* settleGoal(sessionID, "paused", `Reached the limit of ${SessionGoal.MAX_ROUNDS} rounds`)
+      if (goal.rounds >= goal.maxRounds) {
+        yield* settleGoal(sessionID, "paused", `Reached the limit of ${goal.maxRounds} rounds`)
         return false
       }
 
@@ -301,7 +324,7 @@ const layer = Layer.effect(
         )
       const verdict = (yield* review) ?? (yield* review)
       // `/goal pause`, `clear` or a new goal may have landed while the reviewer ran.
-      const latest = goals.get(sessionID)
+      const latest = yield* goals.get(sessionID)
       if (latest?.id !== goal.id || latest.status !== "active") return false
       if (!verdict) {
         yield* settleGoal(sessionID, "paused", "The goal reviewer gave no usable verdict")
@@ -332,7 +355,7 @@ const layer = Layer.effect(
         return false
       }
       const next = { ...latest, rounds: latest.rounds + 1, stalls, reason: verdict.reason }
-      goals.set(sessionID, next)
+      yield* goals.set(next)
       yield* synthetic(
         sessionID,
         lastUser,
@@ -1519,7 +1542,9 @@ const layer = Layer.effect(
                 )
                 .pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
-              MessageV2.toModelMessagesEffect(msgs, model),
+              MessageV2.toModelMessagesEffect(msgs, model).pipe(
+                Effect.flatMap((list) => remindGoal(sessionID, msgs, list)),
+              ),
               Effect.flatMap(InstanceState.context, (ctx) => memory.system(ctx.worktree)),
             ])
             /*
@@ -1668,21 +1693,19 @@ const layer = Layer.effect(
       })
       const text = SessionGoal.unquote(input.arguments.trim())
       const control = text.toLowerCase()
-      const goal = goals.get(input.sessionID)
+      const goal = yield* goals.get(input.sessionID)
       if (text === "")
         return yield* fail(goal ? `${SessionGoal.describe(goal)}\n${SessionGoal.USAGE}` : SessionGoal.USAGE)
 
       if (control === "pause") {
         if (goal?.status !== "active") return yield* fail("No active goal to pause.")
         // The user's command wins over the loop.
-        const paused = { ...goal, status: "paused" as const, reason: "Paused by the user" }
-        goals.set(input.sessionID, paused)
-        yield* goalToast(paused)
+        yield* goalToast(yield* goals.set({ ...goal, status: "paused", reason: "Paused by the user" }))
         return yield* lastAssistant(input.sessionID)
       }
       if (control === "clear") {
         if (!goal) return yield* fail("No goal is set.")
-        goals.delete(input.sessionID)
+        yield* goals.clear(input.sessionID)
         return yield* lastAssistant(input.sessionID)
       }
 
@@ -1701,8 +1724,14 @@ const layer = Layer.effect(
       if (control === "resume") {
         if (goal?.status !== "paused") return yield* fail("No paused goal to resume.")
         // The resume continuation is the first round of a new budget.
-        const resumed: SessionGoal.State = { ...goal, status: "active", rounds: 1, stalls: 0, reason: undefined }
-        goals.set(input.sessionID, resumed)
+        const resumed = yield* goals.set({
+          ...goal,
+          status: "active",
+          rounds: 1,
+          stalls: 0,
+          reason: undefined,
+          boot: SessionGoal.boot(),
+        })
         return yield* send(resumed, SessionGoal.continuation(resumed, ["The user resumed the goal."]))
       }
 
@@ -1710,14 +1739,17 @@ const layer = Layer.effect(
         return yield* fail(
           `A goal objective is limited to ${SessionGoal.MAX_OBJECTIVE} characters (got ${text.length}).`,
         )
-      const created: SessionGoal.State = {
+      const created = yield* goals.set({
         id: crypto.randomUUID(),
+        sessionID: input.sessionID,
         objective: text,
         status: "active",
         rounds: 0,
+        maxRounds: SessionGoal.MAX_ROUNDS,
         stalls: 0,
-      }
-      goals.set(input.sessionID, created)
+        boot: SessionGoal.boot(),
+        time: { updated: Date.now() },
+      })
       // Titles come from the first user message, and the kickoff is not one the person wrote.
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       if (!session.parentID && Session.isDefaultTitle(session.title))
@@ -2006,6 +2038,7 @@ export const node = LayerNode.make({
     RuntimeFlags.node,
     Database.node,
     BackgroundJob.node,
+    SessionGoal.node,
   ],
 })
 

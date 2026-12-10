@@ -12,6 +12,7 @@ import Notifications from "./system/notifications"
 import PluginManager from "./system/plugins"
 import Memory from "./system/memory"
 import WhichKey from "./system/which-key"
+import SessionGoal from "./session/goal"
 import SessionLoop from "./session/loop"
 import SessionVariants from "./session/variants"
 
@@ -38,5 +39,6 @@ export function createBuiltinPlugins(options: { experimentalEventSystem: boolean
     DiffViewer,
     SessionLoop,
     SessionVariants,
+    SessionGoal,
   ]
 }

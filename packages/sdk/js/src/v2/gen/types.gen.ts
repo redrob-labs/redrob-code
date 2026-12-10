@@ -72,6 +72,7 @@ export type Event =
   | EventBrowserRequestRefused
   | EventSessionNextAttachment
   | EventRoutineUpdated
+  | EventSessionGoalUpdated
   | EventTodoUpdated
   | EventLspUpdated
   | EventPermissionAsked
@@ -754,6 +755,23 @@ export type Routine = {
   reason?: string
   time: {
     created: number
+    updated: number
+  }
+}
+
+export type SessionGoalStatus = "active" | "paused" | "complete"
+
+export type SessionGoal = {
+  id: string
+  sessionID: string
+  objective: string
+  status: SessionGoalStatus
+  reason?: string
+  rounds: number
+  maxRounds: number
+  stalls: number
+  boot: string
+  time: {
     updated: number
   }
 }
@@ -1517,6 +1535,14 @@ export type GlobalEvent = {
         type: "routine.updated"
         properties: {
           info: Routine
+        }
+      }
+    | {
+        id: string
+        type: "session.goal.updated"
+        properties: {
+          sessionID: string
+          goal: SessionGoal
         }
       }
     | {
@@ -2622,6 +2648,10 @@ export type McpStatusConnected = {
   status: "connected"
 }
 
+export type McpStatusConnecting = {
+  status: "connecting"
+}
+
 export type McpStatusDisabled = {
   status: "disabled"
 }
@@ -2642,6 +2672,7 @@ export type McpStatusNeedsClientRegistration = {
 
 export type McpStatus =
   | McpStatusConnected
+  | McpStatusConnecting
   | McpStatusDisabled
   | McpStatusFailed
   | McpStatusNeedsAuth
@@ -3345,6 +3376,7 @@ export type V2Event =
   | BrowserRequestRefused
   | SessionNextAttachment
   | RoutineUpdated
+  | SessionGoalUpdated
   | TodoUpdated
   | LspUpdated
   | PermissionAsked
@@ -6387,6 +6419,24 @@ export type RoutineUpdated = {
   }
 }
 
+export type SessionGoalUpdated = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.goal.updated"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    goal: SessionGoal
+  }
+}
+
 export type TodoUpdated = {
   id: string
   metadata?: {
@@ -7681,6 +7731,15 @@ export type EventRoutineUpdated = {
   type: "routine.updated"
   properties: {
     info: Routine
+  }
+}
+
+export type EventSessionGoalUpdated = {
+  id: string
+  type: "session.goal.updated"
+  properties: {
+    sessionID: string
+    goal: SessionGoal
   }
 }
 
@@ -11195,6 +11254,40 @@ export type SessionTodoResponses = {
 }
 
 export type SessionTodoResponse = SessionTodoResponses[keyof SessionTodoResponses]
+
+export type SessionGoalData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/goal"
+}
+
+export type SessionGoalErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionGoalError = SessionGoalErrors[keyof SessionGoalErrors]
+
+export type SessionGoalResponses = {
+  /**
+   * The session's goal, or null
+   */
+  200: SessionGoal
+}
+
+export type SessionGoalResponse = SessionGoalResponses[keyof SessionGoalResponses]
 
 export type SessionDiffData = {
   body?: never

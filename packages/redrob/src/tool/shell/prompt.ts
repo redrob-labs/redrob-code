@@ -18,6 +18,10 @@ export function parameterSchema() {
     timeout: Schema.optional(PositiveInt).annotate({
       description: "Optional timeout in milliseconds. When it expires, the command moves to the background.",
     }),
+    background: Schema.optional(Schema.Boolean).annotate({
+      description:
+        "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need '&' at the end of the command. You will be notified when it completes. DO NOT poll for completion. With a timeout, the command is stopped when it expires.",
+    }),
     workdir: Schema.optional(Schema.String).annotate({
       description: `The working directory to run the command in. Defaults to the current directory. Use this instead of 'cd' commands.`,
     }),

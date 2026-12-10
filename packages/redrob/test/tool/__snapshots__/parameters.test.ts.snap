@@ -20,6 +20,10 @@ exports[`tool parameters JSON Schema (wire shape) bash 1`] = `
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "background": {
+      "description": "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need '&' at the end of the command. You will be notified when it completes. DO NOT poll for completion. With a timeout, the command is stopped when it expires.",
+      "type": "boolean",
+    },
     "command": {
       "description": "The command to execute",
       "type": "string",

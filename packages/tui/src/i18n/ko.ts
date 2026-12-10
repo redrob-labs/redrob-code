@@ -366,12 +366,14 @@ export const dict: Record<TuiI18nKey, string> = {
   "provider.dialog.title": "AI 서비스 연결",
   "auth.logout.select": "어느 계정에서 로그아웃할까요?",
   "auth.logout.none": "로그인되어 있지 않아요. /login으로 로그인하세요.",
-  "auth.logout.external": "{{name}} 계정은 REDROB_API_KEY나 레드롭 데스크톱으로 로그인돼 있어요. 그쪽에서 로그아웃하세요.",
+  "auth.logout.external":
+    "{{name}} 계정은 REDROB_API_KEY나 레드롭 데스크톱으로 로그인돼 있어요. 그쪽에서 로그아웃하세요.",
   "auth.logout.confirm.title": "로그아웃",
   "auth.logout.confirm.message": "{{name}}에서 로그아웃할까요? /login으로 다시 로그인할 수 있어요.",
   "auth.logout.failed": "로그아웃하지 못했어요. 다시 해 보세요.",
   "auth.logout.done": "{{name}}에서 로그아웃했어요",
-  "auth.logout.still_connected": "저장된 로그인은 지웠지만, REDROB_API_KEY나 레드롭 데스크톱으로 {{name}}에 아직 연결돼 있어요.",
+  "auth.logout.still_connected":
+    "저장된 로그인은 지웠지만, REDROB_API_KEY나 레드롭 데스크톱으로 {{name}}에 아직 연결돼 있어요.",
   "provider.category.popular": "인기",
   "provider.category.providers": "AI 서비스",
   "provider.description.redrob": "(추천)",
@@ -519,7 +521,8 @@ export const dict: Record<TuiI18nKey, string> = {
   "session.tool.browser.action.scroll": "스크롤",
   "session.tool.browser.action.wait": "기다리기",
   "session.tool.browser.action.screenshot": "스크린샷",
-  "session.tool.browser.pairing": "크롬에서 허용을 눌러 주세요 (코드 {{code}}). 컴퓨터 알림과 레드롭 확장 옆 패널에 떠요.",
+  "session.tool.browser.pairing":
+    "크롬에서 허용을 눌러 주세요 (코드 {{code}}). 컴퓨터 알림과 레드롭 확장 옆 패널에 떠요.",
   "session.tool.browser.connect":
     "내 크롬을 쓰려면 크롬에 레드롭 확장을 설치하고, 확장 설정의 레드롭 챗에서 같은 레드롭 계정으로 연결해 주세요.",
   "session.tool.questions_asked.one": "질문 {{count}}개 끝",
@@ -826,6 +829,16 @@ export const dict: Record<TuiI18nKey, string> = {
   "mcp.status.enabled": "켜짐",
   "mcp.status.disabled": "꺼짐",
   "mcp.status.failed": "실패",
+
+  // Goal (/goal)
+  "goal.label.active": "목표",
+  "goal.label.paused": "목표 멈춤",
+  "goal.label.complete": "목표 달성",
+  "goal.dialog.title": "목표",
+  "goal.action.pause": "멈추기",
+  "goal.action.resume": "다시 시작",
+  "goal.action.clear": "지우기",
+  "goal.failed.title": "목표를 바꾸지 못했어요",
 
   "loop.status": "최대 {max}번 중 {cycle}번째",
   "loop.start.title": "오토파일럿 시작",

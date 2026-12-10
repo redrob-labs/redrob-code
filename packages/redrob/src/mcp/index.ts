@@ -1,4 +1,7 @@
 import path from "node:path"
+import { createHash } from "node:crypto"
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { Global } from "@redrob-code/core/global"
 import { pathToFileURL } from "node:url"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
 import { ConfigV1 } from "@redrob-code/core/v1/config/config"
@@ -83,6 +86,10 @@ export type McpCaller = McpCatalog.Caller
 const StatusConnected = Schema.Struct({ status: Schema.Literal("connected") }).annotate({
   identifier: "MCPStatusConnected",
 })
+/** Listed from the tools saved last time while the connection is still being made. */
+const StatusConnecting = Schema.Struct({ status: Schema.Literal("connecting") }).annotate({
+  identifier: "MCPStatusConnecting",
+})
 const StatusDisabled = Schema.Struct({ status: Schema.Literal("disabled") }).annotate({
   identifier: "MCPStatusDisabled",
 })
@@ -99,6 +106,7 @@ const StatusNeedsClientRegistration = Schema.Struct({
 
 export const Status = Schema.Union([
   StatusConnected,
+  StatusConnecting,
   StatusDisabled,
   StatusFailed,
   StatusNeedsAuth,
@@ -118,6 +126,50 @@ type McpEntry = NonNullable<ConfigV1.Info["mcp"]>[string]
 
 function isMcpConfigured(entry: McpEntry): entry is ConfigMCPV1.Info {
   return typeof entry === "object" && entry !== null && "type" in entry
+}
+
+/**
+ * Each server's tool list from its last successful connection (upstream opencode #67899), so a new session lists a
+ * slow server's tools at once and connects it on first use instead of waiting for it. Keyed by name and the config
+ * that decides what the server is; `enabled` and `timeout` do not change its tools.
+ */
+function savedToolsFile(key: string, mcp: ConfigMCPV1.Info) {
+  const { enabled: _enabled, timeout: _timeout, ...identity } = mcp
+  const hash = createHash("sha256")
+    .update(JSON.stringify([key, identity]))
+    .digest("hex")
+    .slice(0, 32)
+  return path.join(Global.Path.state, "mcp-tools", `${hash}.json`)
+}
+
+const recallTools = (key: string, mcp: ConfigMCPV1.Info) =>
+  Effect.promise(() =>
+    readFile(savedToolsFile(key, mcp), "utf8").then(
+      (text): MCPToolDef[] | undefined => {
+        const value: unknown = JSON.parse(text)
+        return Array.isArray(value) ? (value as MCPToolDef[]) : undefined
+      },
+      () => undefined,
+    ),
+  )
+
+const rememberTools = (key: string, mcp: ConfigMCPV1.Info, defs: MCPToolDef[]) =>
+  Effect.promise(async () => {
+    const file = savedToolsFile(key, mcp)
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, JSON.stringify(defs))
+  }).pipe(Effect.ignore)
+
+const forgetTools = (key: string, mcp: ConfigMCPV1.Info) =>
+  Effect.promise(() => rm(savedToolsFile(key, mcp), { force: true })).pipe(Effect.ignore)
+
+/**
+ * A server that is gone rather than down: its command does not exist, or its URL answers 404 or 410. It is dropped
+ * instead of retried on every call (upstream opencode #68357).
+ */
+function isGone(status: Status) {
+  if (status.status !== "failed") return false
+  return /ENOENT|not found in \$PATH|command not found|\b404\b|\b410\b/i.test(status.error)
 }
 
 function remoteURL(value: string) {
@@ -450,6 +502,7 @@ const layer = Layer.effect(
         yield* Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
         return use(raced)
       }
+      yield* rememberTools(key, mcp, listed)
       const entry: Pooled = { client, defs: listed, instructions: client.getInstructions()?.trim(), directories }
       pool.set(id, entry)
       hooks(client).close.add(() => {
@@ -484,6 +537,7 @@ const layer = Layer.effect(
           if (!listed) {
             return yield* Effect.fail(new Error("Failed to get tools"))
           }
+          yield* rememberTools(key, mcp, listed)
           return {
             mcpClient,
             status,
@@ -633,6 +687,8 @@ const layer = Layer.effect(
           bridge,
           directory: yield* InstanceState.directory,
         }
+        // Servers listed from their saved tools, connected once the state exists.
+        const background: string[] = []
 
         yield* Effect.forEach(
           Object.entries(config),
@@ -645,6 +701,15 @@ const layer = Layer.effect(
 
               if (mcp.enabled === false) {
                 s.status[key] = { status: "disabled" }
+                return
+              }
+
+              const saved = yield* recallTools(key, mcp)
+              if (saved) {
+                s.defs[key] = saved
+                s.status[key] = { status: "connecting" }
+                s.dropped[key] = true
+                background.push(key)
                 return
               }
 
@@ -683,6 +748,7 @@ const layer = Layer.effect(
 
         const entry = { s, bridge }
         live.add(entry)
+        for (const key of background) reconnect(s, key).catch(() => undefined)
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
@@ -872,6 +938,14 @@ const layer = Layer.effect(
           if (!result.mcpClient) {
             s.status[name] = result.status
             const reason = "error" in result.status ? result.status.error : result.status.status
+            if (isGone(result.status)) {
+              delete s.dropped[name]
+              delete s.defs[name]
+              delete s.instructions[name]
+              yield* forgetTools(name, mcp)
+              yield* Effect.logWarning("MCP server is gone; dropping its tools", { server: name, reason })
+              yield* events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore)
+            }
             return yield* Effect.fail(new Error(`MCP server "${name}" did not reconnect: ${reason}`))
           }
           yield* storeClient(s, name, result.mcpClient, result.defs!, result.instructions, mcp.timeout)
@@ -882,6 +956,7 @@ const layer = Layer.effect(
       s.dropped[name] = next
       next.catch(() => {
         if (s.dropped[name] === next) s.dropped[name] = true
+        if (s.status[name]?.status === "connecting") s.status[name] = { status: "failed", error: "Could not connect" }
       })
       return next
     }
