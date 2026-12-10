@@ -593,7 +593,7 @@ export const ShellTool = Tool.define(
                   sink?.write(chunk)
                 } else {
                   full += chunk
-                  if (Buffer.byteLength(full, "utf-8") > limits.maxBytes) return spill()
+                  if (Buffer.byteLength(full, "utf-8") > limits.maxBytes) return spill(true)
                 }
 
                 return ctx.metadata({
@@ -612,15 +612,15 @@ export const ShellTool = Tool.define(
         ),
       })
 
-      // Moves the buffered output to a file and streams the rest there.
-      const spill = Effect.fnUntraced(function* () {
+      // Moves the buffered output to a file and streams the rest there; `truncating` when it outgrew the limit.
+      const spill = Effect.fnUntraced(function* (truncating: boolean) {
         if (file) return
         const text = full
         full = ""
         const next = yield* trunc.write(text)
         if (file) return
         file = next
-        cut = true
+        if (truncating) cut = true
         sink = createWriteStream(next, { flags: "a" })
         yield* ctx.metadata({ metadata: { output: last } })
       })
@@ -670,13 +670,15 @@ export const ShellTool = Tool.define(
       })
 
       if (exit.kind === "timeout") {
-        yield* spill()
+        yield* spill(false)
         const output = yield* render([
           `Command moved to the background (job ID: ${job.id}) after its timeout of ${input.timeout} ms. It is still running.`,
           `Output is streaming to: ${file}`,
           "You will be notified when it finishes. Do not start another copy while it is running.",
         ])
-        yield* notify(job.id, input.command, ctx, () => render([`Command exited with code ${code ?? "unknown"}.`]))
+        yield* notify(job.id, input.command, ctx, () =>
+          render([`Command exited with code ${code ?? "unknown"}.`, `Full output: ${file}`]),
+        )
         return {
           title: input.command,
           metadata: {

@@ -223,7 +223,6 @@ const layer = Layer.effect(
         synthetic: true,
         text,
         ...(metadata ? { metadata } : {}),
-        time: { start: Date.now(), end: Date.now() },
       })
     })
 
