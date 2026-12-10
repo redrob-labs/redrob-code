@@ -169,7 +169,7 @@ bun typecheck                # 전체 패키지
 cd packages/core && bun test # 테스트는 패키지 디렉터리에서 실행 (저장소 루트 금지)
 ```
 
-`bun@1.3.14`이 필요하며 pre-push 훅이 이를 검사합니다.
+`bun@1.4.4`이 필요하며 pre-push 훅이 이를 검사합니다.
 
 브랜치 모델과 풀 리퀘스트 방법은
 [docs/BRANCHING.md](./docs/BRANCHING.md)에 있습니다.
