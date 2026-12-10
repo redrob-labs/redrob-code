@@ -55,7 +55,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
     [[RuntimeFlags.node, RuntimeFlags.layer(flags)]],
   )
 
-const it = testEffect(layer())
+const it = testEffect(layer({ experimentalBackgroundSubagents: false }))
 const background = testEffect(layer({ experimentalBackgroundSubagents: true }))
 
 function defer<T>() {

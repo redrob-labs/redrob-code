@@ -23,10 +23,9 @@ export interface TaskPromptOps {
 
 const id = "task"
 const BACKGROUND_DESCRIPTION = [
-  "Background mode: background=true launches the subagent asynchronously and returns immediately.",
-  "Foreground is the default; use it when you need the result before continuing.",
-  "Use background only for independent work that can run while you continue elsewhere.",
-  "You will be notified automatically when it finishes.",
+  "Subagents run in the background by default: the call returns immediately and you are notified automatically when it finishes.",
+  "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+  "Pass background=false only when you cannot continue without the result.",
 ].join(" ")
 const BACKGROUND_STARTED = [
   "The task is working in the background. You will be notified automatically when it finishes.",
@@ -57,7 +56,7 @@ export const Parameters = Schema.Struct({
   ...BaseParameterFields,
   background: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Run the agent in the background. You will be notified when it completes. DO NOT sleep, poll, or proactively check on its progress",
+      "Run the agent in the background (default true). You will be notified when it completes. DO NOT sleep, poll, or proactively check on its progress. Set false only when you need the result before continuing.",
   }),
 })
 
@@ -94,12 +93,14 @@ export const TaskTool = Tool.define(
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
-      const runInBackground = params.background === true
-      if (runInBackground && !flags.experimentalBackgroundSubagents) {
+      // Background by default (upstream opencode #63382). REDROB_EXPERIMENTAL_BACKGROUND_SUBAGENTS=false hides the
+      // parameter and runs every subagent in the foreground.
+      if (params.background === true && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(
-          new Error("Background subagents require REDROB_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
+          new Error("Background subagents are off (REDROB_EXPERIMENTAL_BACKGROUND_SUBAGENTS=false)"),
         )
       }
+      const runInBackground = flags.experimentalBackgroundSubagents && params.background !== false
 
       const parent = yield* sessions.get(ctx.sessionID)
       let current = parent
