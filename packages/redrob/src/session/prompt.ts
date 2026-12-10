@@ -58,6 +58,9 @@ import { SessionTable } from "@redrob-code/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@redrob-code/llm"
+import { BackgroundJob } from "@/background/job"
+import { TuiEvent } from "@/server/tui-event"
+import { SessionGoal } from "./goal"
 
 /** Sent when a reply stops at the output token limit (upstream opencode #53876). */
 const CONTINUE_AFTER_OUTPUT_LIMIT =
@@ -180,7 +183,9 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const background = yield* BackgroundJob.Service
     const { db } = database
+    const goals = new Map<SessionID, SessionGoal.State>()
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
@@ -191,7 +196,151 @@ const layer = Layer.effect(
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      yield* settleGoal(sessionID, "paused", "Stopped by the user")
       yield* state.cancel(sessionID)
+    })
+
+    /** A user message the loop adds itself: hidden from the person's own history, read by the model. */
+    const synthetic = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      user: SessionV1.User,
+      text: string,
+      metadata?: Record<string, string>,
+    ) {
+      const message = yield* sessions.updateMessage({
+        id: MessageID.ascending(),
+        role: "user",
+        sessionID,
+        time: { created: Date.now() },
+        agent: user.agent,
+        model: user.model,
+      })
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: message.id,
+        sessionID,
+        type: "text",
+        synthetic: true,
+        text,
+        ...(metadata ? { metadata } : {}),
+        time: { start: Date.now(), end: Date.now() },
+      })
+    })
+
+    const goalToast = (goal: SessionGoal.State) =>
+      events
+        .publish(TuiEvent.ToastShow, {
+          title: "Goal",
+          message: SessionGoal.describe(goal),
+          variant: goal.status === "complete" ? "success" : goal.status === "paused" ? "warning" : "info",
+          duration: 6000,
+        })
+        .pipe(Effect.ignore)
+
+    const settleGoal = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      status: "paused" | "complete",
+      reason: string,
+    ) {
+      const goal = goals.get(sessionID)
+      if (goal?.status !== "active") return
+      const next = { ...goal, status, reason }
+      goals.set(sessionID, next)
+      yield* goalToast(next)
+    })
+
+    /**
+     * Runs where the loop would stop. With an active goal, a reviewer reads the conversation and either ends the
+     * goal or adds a continuation, and the loop goes on (upstream opencode #59437). True means keep looping.
+     */
+    const goalIdle = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      msgs: SessionV1.WithParts[],
+      lastUser: SessionV1.User,
+      lastAssistant: SessionV1.Assistant,
+    ) {
+      const goal = goals.get(sessionID)
+      if (goal?.status !== "active") return false
+      if (lastAssistant.error) {
+        yield* settleGoal(sessionID, "paused", "The session stopped on an error")
+        return false
+      }
+      // A background subagent or shell wakes the session with its result, and the reviewer runs again then.
+      const waiting = (yield* background.list()).some(
+        (job) => job.status === "running" && job.metadata?.parentSessionId === sessionID,
+      )
+      if (waiting) return false
+      if (goal.rounds >= SessionGoal.MAX_ROUNDS) {
+        yield* settleGoal(sessionID, "paused", `Reached the limit of ${SessionGoal.MAX_ROUNDS} rounds`)
+        return false
+      }
+
+      const agent = (yield* agents.get(lastUser.agent)) ?? (yield* agents.defaultInfo())
+      const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+      const history = yield* MessageV2.toModelMessagesEffect(msgs, model)
+      const review = llm
+        .stream({
+          agent,
+          user: lastUser,
+          system: [],
+          tools: {},
+          model,
+          sessionID,
+          retries: 2,
+          messages: [...history, { role: "user", content: SessionGoal.judge(goal.objective) }],
+        })
+        .pipe(
+          Stream.filter(LLMEvent.is.textDelta),
+          Stream.map((event) => event.text),
+          Stream.mkString,
+          Effect.map(SessionGoal.parseVerdict),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("goal review failed", { "session.id": sessionID, cause: Cause.pretty(cause) }).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        )
+      const verdict = (yield* review) ?? (yield* review)
+      // `/goal pause`, `clear` or a new goal may have landed while the reviewer ran.
+      const latest = goals.get(sessionID)
+      if (latest?.id !== goal.id || latest.status !== "active") return false
+      if (!verdict) {
+        yield* settleGoal(sessionID, "paused", "The goal reviewer gave no usable verdict")
+        return false
+      }
+      if (verdict.verdict === "done") {
+        yield* settleGoal(sessionID, "complete", verdict.reason)
+        return false
+      }
+      if (verdict.verdict !== "continue") {
+        yield* settleGoal(sessionID, "paused", verdict.reason)
+        return false
+      }
+
+      // A round that repeats the last reason or calls no tool since the last goal message is a stall.
+      const start = msgs.findLastIndex(
+        (msg) =>
+          msg.info.role === "user" && msg.parts.some((part) => part.type === "text" && part.metadata?.goal === goal.id),
+      )
+      const usedTools =
+        start === -1 ||
+        msgs
+          .slice(start + 1)
+          .some((msg) => msg.info.role === "assistant" && msg.parts.some((part) => part.type === "tool"))
+      const stalls = SessionGoal.sameReason(latest.reason, verdict.reason) || !usedTools ? latest.stalls + 1 : 0
+      if (stalls >= SessionGoal.MAX_STALLS) {
+        yield* settleGoal(sessionID, "paused", `Not making progress: ${verdict.reason}`)
+        return false
+      }
+      const next = { ...latest, rounds: latest.rounds + 1, stalls, reason: verdict.reason }
+      goals.set(sessionID, next)
+      yield* synthetic(
+        sessionID,
+        lastUser,
+        SessionGoal.continuation(next, [verdict.reason, verdict.next_step && `Next step: ${verdict.next_step}`]),
+        { goal: next.id },
+      )
+      return true
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -1227,6 +1376,7 @@ const layer = Layer.effect(
                 callID: orphan.callID,
               })
             }
+            if (yield* goalIdle(sessionID, msgs, lastUser, lastAssistant)) continue
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
             break
           }
@@ -1468,23 +1618,7 @@ const layer = Layer.effect(
                   return "break" as const
                 }
                 outputLimitContinues++
-                const nudge = yield* sessions.updateMessage({
-                  id: MessageID.ascending(),
-                  role: "user",
-                  sessionID,
-                  time: { created: Date.now() },
-                  agent: lastUser.agent,
-                  model: lastUser.model,
-                })
-                yield* sessions.updatePart({
-                  id: PartID.ascending(),
-                  messageID: nudge.id,
-                  sessionID,
-                  type: "text",
-                  synthetic: true,
-                  text: CONTINUE_AFTER_OUTPUT_LIMIT,
-                  time: { start: Date.now(), end: Date.now() },
-                })
+                yield* synthetic(sessionID, lastUser, CONTINUE_AFTER_OUTPUT_LIMIT)
                 return "continue" as const
               }
             }
@@ -1527,12 +1661,80 @@ const layer = Layer.effect(
       return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready)
     })
 
+    const goalCommand = Effect.fnUntraced(function* (input: CommandInput) {
+      const fail = Effect.fnUntraced(function* (message: string) {
+        const error = new NamedError.Unknown({ message })
+        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+        throw error
+      })
+      const text = SessionGoal.unquote(input.arguments.trim())
+      const control = text.toLowerCase()
+      const goal = goals.get(input.sessionID)
+      if (text === "")
+        return yield* fail(goal ? `${SessionGoal.describe(goal)}\n${SessionGoal.USAGE}` : SessionGoal.USAGE)
+
+      if (control === "pause") {
+        if (goal?.status !== "active") return yield* fail("No active goal to pause.")
+        // The user's command wins over the loop.
+        const paused = { ...goal, status: "paused" as const, reason: "Paused by the user" }
+        goals.set(input.sessionID, paused)
+        yield* goalToast(paused)
+        return yield* lastAssistant(input.sessionID)
+      }
+      if (control === "clear") {
+        if (!goal) return yield* fail("No goal is set.")
+        goals.delete(input.sessionID)
+        return yield* lastAssistant(input.sessionID)
+      }
+
+      const model = input.model ? Provider.parseModel(input.model) : yield* currentModel(input.sessionID)
+      const agent = input.agent ?? (yield* agents.defaultInfo()).name
+      const send = (state: SessionGoal.State, body: string) =>
+        prompt({
+          sessionID: input.sessionID,
+          messageID: input.messageID,
+          model,
+          agent,
+          variant: input.variant,
+          parts: [{ type: "text", text: body, metadata: { goal: state.id } }, ...(input.parts ?? [])],
+        })
+
+      if (control === "resume") {
+        if (goal?.status !== "paused") return yield* fail("No paused goal to resume.")
+        // The resume continuation is the first round of a new budget.
+        const resumed: SessionGoal.State = { ...goal, status: "active", rounds: 1, stalls: 0, reason: undefined }
+        goals.set(input.sessionID, resumed)
+        return yield* send(resumed, SessionGoal.continuation(resumed, ["The user resumed the goal."]))
+      }
+
+      if (text.length > SessionGoal.MAX_OBJECTIVE)
+        return yield* fail(
+          `A goal objective is limited to ${SessionGoal.MAX_OBJECTIVE} characters (got ${text.length}).`,
+        )
+      const created: SessionGoal.State = {
+        id: crypto.randomUUID(),
+        objective: text,
+        status: "active",
+        rounds: 0,
+        stalls: 0,
+      }
+      goals.set(input.sessionID, created)
+      // Titles come from the first user message, and the kickoff is not one the person wrote.
+      const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      if (!session.parentID && Session.isDefaultTitle(session.title))
+        yield* sessions
+          .setTitle({ sessionID: input.sessionID, title: SessionGoal.truncate(text, 60) })
+          .pipe(Effect.ignore)
+      return yield* send(created, SessionGoal.kickoff(text))
+    })
+
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
       yield* Effect.logInfo("command", {
         "session.id": input.sessionID,
         command: input.command,
         agent: input.agent,
       })
+      if (input.command === SessionGoal.COMMAND) return yield* goalCommand(input)
       const cmd = yield* commands.get(input.command)
       if (!cmd) {
         const available = (yield* commands.list()).map((c) => c.name)
@@ -1804,6 +2006,7 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     Database.node,
+    BackgroundJob.node,
   ],
 })
 
