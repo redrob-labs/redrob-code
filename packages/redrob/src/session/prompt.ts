@@ -1718,7 +1718,7 @@ const layer = Layer.effect(
           model,
           agent,
           variant: input.variant,
-          parts: [{ type: "text", text: body, metadata: { goal: state.id } }, ...(input.parts ?? [])],
+          parts: [{ type: "text", text: body, synthetic: true, metadata: { goal: state.id } }, ...(input.parts ?? [])],
         })
 
       if (control === "resume") {

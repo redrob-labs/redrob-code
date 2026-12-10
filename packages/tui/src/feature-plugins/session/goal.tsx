@@ -1,6 +1,6 @@
 import type { TuiPlugin, TuiPluginApi } from "@redrob-code/plugin/tui"
 import type { SessionGoal } from "@redrob-labs/sdk/v2"
-import { createEffect, createSignal, on, onCleanup, Show } from "solid-js"
+import { createSignal, Show } from "solid-js"
 
 import type { BuiltinTuiPlugin } from "../builtins"
 import { kvTranslator } from "../../i18n"
@@ -9,36 +9,10 @@ const id = "internal:goal"
 
 /**
  * The goal `/goal` set on a session, under the prompt (after upstream opencode's prompt/goal.tsx, #59437).
- * Its continuations are hidden from the transcript, so this is where a running goal shows. Fetched when the
- * session changes, kept current from `session.goal.updated`. Selecting it opens pause / resume / clear.
+ * Selecting it opens pause / resume / clear.
  */
-function GoalStatus(props: { api: TuiPluginApi; sessionID: string }) {
-  const [goal, setGoal] = createSignal<SessionGoal>()
-  // A change that arrives while a fetch is in flight is newer than its reply.
-  let turn = 0
-  createEffect(
-    on(
-      () => props.sessionID,
-      (sessionID) => {
-        setGoal(undefined)
-        const current = ++turn
-        void props.api.client.session.goal({ sessionID }).then(
-          (result) => {
-            if (current === turn) setGoal(result.data ?? undefined)
-          },
-          () => undefined,
-        )
-      },
-    ),
-  )
-  onCleanup(
-    props.api.event.on("session.goal.updated", (event) => {
-      if (event.properties.sessionID !== props.sessionID) return
-      turn++
-      setGoal(event.properties.goal ?? undefined)
-    }),
-  )
-
+function GoalStatus(props: { api: TuiPluginApi; sessionID: string; goal: () => SessionGoal | undefined }) {
+  const goal = props.goal
   const t = () => kvTranslator(props.api.kv)
   const theme = () => props.api.theme.current
   const color = (current: SessionGoal) =>
@@ -89,11 +63,32 @@ function GoalStatus(props: { api: TuiPluginApi; sessionID: string }) {
 }
 
 const tui: TuiPlugin = async (api) => {
+  /*
+    Held here rather than in the view: the slot remounts its content on every change, so a view that fetched on
+    mount would fetch forever. Each session is fetched once, then kept current from `session.goal.updated`.
+  */
+  const [goals, setGoals] = createSignal<Record<string, SessionGoal | null>>({})
+  const fetched = new Set<string>()
+  const put = (sessionID: string, goal: SessionGoal | null) => setGoals((all) => ({ ...all, [sessionID]: goal }))
+  const read = (sessionID: string) => {
+    if (!fetched.has(sessionID)) {
+      fetched.add(sessionID)
+      void api.client.session.goal({ sessionID }).then(
+        (result) => {
+          if (goals()[sessionID] === undefined) put(sessionID, result.data ?? null)
+        },
+        () => fetched.delete(sessionID),
+      )
+    }
+    return goals()[sessionID] ?? undefined
+  }
+  api.event.on("session.goal.updated", (event) => put(event.properties.sessionID, event.properties.goal ?? null))
+
   api.slots.register({
     order: 100,
     slots: {
       session_prompt_right(_ctx, props) {
-        return <GoalStatus api={api} sessionID={props.session_id} />
+        return <GoalStatus api={api} sessionID={props.session_id} goal={() => read(props.session_id)} />
       },
     },
   })
