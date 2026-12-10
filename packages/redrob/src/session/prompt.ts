@@ -59,6 +59,12 @@ import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@redrob-code/llm"
 
+/** Sent when a reply stops at the output token limit (upstream opencode #53876). */
+const CONTINUE_AFTER_OUTPUT_LIMIT =
+  "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+/** Continuations in a row before the turn fails instead, as upstream does. */
+const OUTPUT_LIMIT_CONTINUES = 2
+
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
 
@@ -1178,6 +1184,7 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         let structured: unknown
         let step = 0
+        let outputLimitContinues = 0
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
@@ -1444,6 +1451,44 @@ const layer = Layer.effect(
                 return "break" as const
               }
             }
+
+            if (handle.message.finish === "length" && !handle.message.error && result === "continue") {
+              const reply = yield* MessageV2.get({ sessionID, messageID: handle.message.id }).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.orDie,
+              )
+              // Tool calls already make the loop go on; only a reply cut off in its text needs a nudge.
+              if (!reply.parts.some((part) => part.type === "tool")) {
+                if (outputLimitContinues >= OUTPUT_LIMIT_CONTINUES) {
+                  handle.message.error = new NamedError.Unknown({
+                    message: `Response still truncated after ${OUTPUT_LIMIT_CONTINUES} output token limit continuations`,
+                  }).toObject()
+                  yield* sessions.updateMessage(handle.message)
+                  yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                  return "break" as const
+                }
+                outputLimitContinues++
+                const nudge = yield* sessions.updateMessage({
+                  id: MessageID.ascending(),
+                  role: "user",
+                  sessionID,
+                  time: { created: Date.now() },
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                })
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: nudge.id,
+                  sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: CONTINUE_AFTER_OUTPUT_LIMIT,
+                  time: { start: Date.now(), end: Date.now() },
+                })
+                return "continue" as const
+              }
+            }
+            outputLimitContinues = 0
 
             if (result === "stop") return "break" as const
             if (result === "compact") {
