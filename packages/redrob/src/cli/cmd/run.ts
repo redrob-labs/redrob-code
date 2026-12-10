@@ -818,7 +818,8 @@ export const RunCommand = effectCmd({
               event.properties.status.type === "idle"
             ) {
               if (pending.size === 0) break
-              if (args.format !== "json") UI.println(UI.Style.TEXT_DIM + `waiting for ${pending.size} background job(s)`)
+              if (args.format !== "json")
+                UI.println(UI.Style.TEXT_DIM + `waiting for ${pending.size} background job(s)`)
               emit("background_wait", { jobs: [...pending] })
             }
 
