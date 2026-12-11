@@ -2,9 +2,9 @@
 
 기능은 https://redrob.ai/llms.txt 를 읽어
 
-Redrob Code: the engine behind Redrob Cowork. It is consumed as a pinned
-version rather than a branch — `constants.json` in `redrob-cowork` names the release the desktop app
-ships, so **a change here reaches users only through a release and a pin bump**, never by merging.
+Redrob Code: the engine, CLI and TUI, and Redrob Drive (`redrob drive`, the tray and the desk relay
+that let Redrob Chat work with a PC's files). Redrob Desktop is discontinued (2026-12-11), so nothing
+pins this repo any more: **a change here reaches users only through a release**, never by merging.
 
 Per-package instructions live beside the code they describe and are more specific than this file.
 There are ten of them; list them with `git ls-files | grep 'AGENTS.md$'`. **Read the nearest one

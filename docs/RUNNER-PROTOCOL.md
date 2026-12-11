@@ -1,9 +1,9 @@
 # Agent runner protocol
 
 How the engine talks to an agent runner: a local OpenAI-compatible provider whose "model" is a coding
-CLI (Claude Code, Codex) that runs its own tools. The desktop app's shim
-(redrob-desktop `apps/desktop/node-host/harness.mjs`) is the one runner today. The shapes below are the
-ones redrob-desktop `apps/desktop/src/v2/features/HARNESS-NEEDS.md` uses; nothing was changed from it.
+CLI (Claude Code, Codex) that runs its own tools. The shapes below came from Redrob Desktop's shim,
+which was the one runner; Redrob Desktop is discontinued (2026-12-11), so no runner ships today and
+the shapes stay as the contract for the next one.
 
 ## Final shapes
 

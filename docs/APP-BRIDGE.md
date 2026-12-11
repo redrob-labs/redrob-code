@@ -1,7 +1,7 @@
 # The app bridge
 
-A running Redrob desktop app (Browser, Office, Canvas, ...) lets the agent drive
-it by serving its own MCP tool server on loopback and registering that server with the
+A running local app (any program on the same machine; `canvas` below is only an example name) lets
+the agent drive it by serving its own MCP tool server on loopback and registering that server with the
 shared daemon. The daemon connects it as an MCP server for every session, so a prompt in
 any Redrob surface can call the app's tools while the app is up, and forgets it the
 moment the app goes away. Companion to [LOCAL-ENGINE-API.md](LOCAL-ENGINE-API.md),
