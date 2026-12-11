@@ -56,7 +56,7 @@ irm https://raw.githubusercontent.com/redrob-labs/redrob-code/main/install.ps1 |
 
 [`install.ps1`](./install.ps1) picks the x64, x64-baseline or arm64 build for your CPU, checks it
 against the release's `SHA256SUMS.txt`, installs `redrob.exe` into `%USERPROFILE%\.redrob\bin`
-(where Redrob Desktop looks, and where `redrob upgrade` can replace it) and adds that folder to
+(where `redrob upgrade` can replace it) and adds that folder to
 your user PATH. A specific version, or a different folder:
 
 ```powershell
@@ -160,10 +160,12 @@ Redrob Code is the engine, the CLI and the terminal UI, plus the SDKs and plugin
 surface built on them. It ships no graphical interface of its own: no desktop
 shell, no web UI, no browser front end.
 
-**Redrob Work is the only GUI.** It drives this engine over the HTTP API that
-`redrob serve` exposes, selecting a project per request with the
-`x-redrob-directory` header. The API, ACP and MCP surfaces are the contract
-between the two; keep them stable.
+**Redrob Chat on the web is the GUI.** `redrob drive setup` turns a computer into a
+Redrob Drive: the engine starts at login, shows a tray icon, and the desk relay
+carries requests from the web chat to the files in the home folder. Clients on
+the same machine use the HTTP API that `redrob serve` exposes, selecting a project
+per request with the `x-redrob-directory` header. The API, ACP and MCP surfaces
+are the contract; keep them stable.
 
 ### Development
 

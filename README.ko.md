@@ -53,8 +53,8 @@ irm https://raw.githubusercontent.com/redrob-labs/redrob-code/main/install.ps1 |
 ```
 
 [`install.ps1`](./install.ps1) 은 CPU에 맞는 x64, x64-baseline, arm64 빌드를 골라 릴리스의
-`SHA256SUMS.txt` 로 검증한 뒤 `redrob.exe` 를 `%USERPROFILE%\.redrob\bin` 에 설치하고(Redrob
-Desktop 이 찾는 위치이고, `redrob upgrade` 로 업데이트됩니다) 그 폴더를 사용자 PATH 에 추가합니다.
+`SHA256SUMS.txt` 로 검증한 뒤 `redrob.exe` 를 `%USERPROFILE%\.redrob\bin` 에 설치하고(`redrob
+upgrade` 로 업데이트됩니다) 그 폴더를 사용자 PATH 에 추가합니다.
 버전이나 설치 폴더를 지정하려면:
 
 ```powershell
