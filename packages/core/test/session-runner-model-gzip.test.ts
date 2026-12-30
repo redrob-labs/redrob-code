@@ -2,7 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import { gunzipSync } from "node:zlib"
 import { LLM, LLMError, Message } from "@redrob-code/llm"
 import { LLMClient, RequestExecutor, WebSocketExecutor } from "@redrob-code/llm/route"
-import { Effect, Exit, Layer } from "effect"
+import { Effect, Exit, Layer, Logger } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { ModelV2 } from "@redrob-code/core/model"
 import { forgetConsoleCharLimits } from "@redrob-code/core/plugin/provider/redrob-body-budget"
@@ -109,6 +109,19 @@ const parseFailed = () =>
       code: null,
     },
   })
+
+/** Runs `effect` with a logger that keeps the fields of every "console request timing" line. */
+const withTimings = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+  const timings: Record<string, unknown>[] = []
+  const logger = Logger.make(({ message }) => {
+    const [text, fields] = Array.isArray(message) ? message : [message]
+    if (text === "console request timing") timings.push(fields as Record<string, unknown>)
+  })
+  return effect.pipe(
+    Effect.provide(Logger.layer([logger])),
+    Effect.map((value) => ({ value, timings })),
+  )
+}
 
 afterEach(() => forgetConsoleCharLimits())
 
@@ -235,6 +248,53 @@ describe("console request gzip", () => {
       expect(server.seen).toHaveLength(2)
       expect(server.seen.map((item) => item.encoding)).toEqual(["gzip", "gzip"])
       expect(server.seen[1]!.json.length).toBeLessThan(server.seen[0]!.json.length)
+    }),
+  )
+
+  it.effect("logs plain bytes, wire bytes and encoding for a gzip send", () =>
+    Effect.gen(function* () {
+      const server = consoleServer([hello])
+      const { timings } = yield* withTimings(send(server))
+      expect(timings).toHaveLength(1)
+      expect(timings[0]).toMatchObject({
+        attempt: 1,
+        bytes: Buffer.byteLength(server.seen[0]!.json),
+        wireBytes: server.seen[0]!.wireBytes,
+        encoding: "gzip",
+      })
+    }),
+  )
+
+  it.effect("logs the 415 gzip send and its plain re-send separately", () =>
+    Effect.gen(function* () {
+      const server = consoleServer([refused415, hello])
+      const { timings } = yield* withTimings(send(server))
+      const plain = Buffer.byteLength(server.seen[0]!.json)
+      expect(timings).toHaveLength(2)
+      expect(timings[0]).toMatchObject({ bytes: plain, wireBytes: server.seen[0]!.wireBytes, encoding: "gzip" })
+      expect(timings[1]).toMatchObject({ bytes: plain, wireBytes: plain, encoding: "identity" })
+      expect(server.seen[1]!.wireBytes).toBe(plain)
+    }),
+  )
+
+  it.effect("gzips a prepared body of exactly 8 KiB and leaves one byte less plain", () =>
+    Effect.gen(function* () {
+      // The prepared body is the prompt plus a fixed JSON envelope; measure the envelope once.
+      const probe = consoleServer([hello])
+      yield* send(probe, { prompt: "x" })
+      const envelope = Buffer.byteLength(probe.seen[0]!.json) - 1
+      const at = (bytes: number) =>
+        Effect.gen(function* () {
+          const server = consoleServer([hello])
+          yield* send(server, { prompt: "x".repeat(bytes - envelope) })
+          return server.seen[0]!
+        })
+      const below = yield* at(CONSOLE_GZIP_MIN_BYTES - 1)
+      const exact = yield* at(CONSOLE_GZIP_MIN_BYTES)
+      expect(Buffer.byteLength(below.json)).toBe(8191)
+      expect(below.encoding).toBeNull()
+      expect(Buffer.byteLength(exact.json)).toBe(8192)
+      expect(exact.encoding).toBe("gzip")
     }),
   )
 
