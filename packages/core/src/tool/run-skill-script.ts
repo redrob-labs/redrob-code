@@ -80,7 +80,7 @@ export const description = [
   "Run one Python script that a loaded skill ships under its scripts/ folder, with no shell.",
   "The working folder is the run folder this session was granted (else the active Location); relative paths in args resolve from it.",
   "Every arg that is a path (or the value of --name=path) must stay inside the run folder, or inside the skill folder for reads. Write results into the run folder.",
-  `At most ${MAX_ARGS} args of ${MAX_ARG_CHARS} characters each; pass long content in a file you write first. A run stops after \`timeout\` seconds (default ${DEFAULT_TIMEOUT_S}, at most ${MAX_TIMEOUT_S}).`,
+  `At most ${MAX_ARGS} args of ${MAX_ARG_CHARS} characters each; pass long content in a file you write first. Unlike bash's millisecond timeout, this tool's \`timeout\` is in seconds (default ${DEFAULT_TIMEOUT_S}, at most ${MAX_TIMEOUT_S}).`,
 ].join("\n")
 
 const failure = (message: string) => new ToolFailure({ message })
@@ -89,6 +89,9 @@ const failure = (message: string) => new ToolFailure({ message })
 function launcherList(py: string): string {
   return spawnSync(py, ["-0p"], { encoding: "utf8", windowsHide: true, timeout: 5_000 }).stdout ?? ""
 }
+
+/** Cached interpreter for real tool runs; installed Python does not change during a daemon run. */
+let chosenInterpreter: { command: string; args: string[] } | undefined
 
 /**
  * The Python to run: on Windows the `py` launcher when installed, as `py -3.12` when it lists 3.12 (the
@@ -101,6 +104,12 @@ export function python(
   find: (cmd: string) => string | null = which,
   installed: (py: string) => string = launcherList,
 ) {
+  const memoize = arguments.length === 0
+  if (memoize && chosenInterpreter) return chosenInterpreter
+  const choose = (interpreter: { command: string; args: string[] }) => {
+    if (memoize) chosenInterpreter = interpreter
+    return interpreter
+  }
   const candidates: Array<[string, string[]]> =
     platform === "win32"
       ? [
@@ -115,9 +124,9 @@ export function python(
   for (const [command, args] of candidates) {
     const found = find(command)
     if (found && (platform !== "win32" || found.toLowerCase().endsWith(".exe")))
-      return { command: found, args: command === "py" && /-(V:)?3\.12\b/.test(installed(found)) ? ["-3.12"] : args }
+      return choose({ command: found, args: command === "py" && /-(V:)?3\.12\b/.test(installed(found)) ? ["-3.12"] : args })
   }
-  return { command: platform === "win32" ? "python" : "python3", args: [] as string[] }
+  return choose({ command: platform === "win32" ? "python" : "python3", args: [] })
 }
 
 function real(value: string): string | undefined {
@@ -148,7 +157,8 @@ export function scriptPath(skillRoot: string, script: string): { file: string; i
   if (scripts === undefined || file === undefined || !statSync(file, { throwIfNoEntry: false })?.isFile())
     return `${script} is not a script of this skill: no such file under its scripts/ folder.`
   if (!MobileProfile.within(scripts, file)) return `${script} leaves the skill's scripts/ folder through a link.`
-  return { file, install: segments[0] === "install" }
+  const canonicalSegments = path.relative(scripts, file).split(path.sep)
+  return { file, install: canonicalSegments[0]?.toLowerCase() === "install" }
 }
 
 /** An arg the path rule checks: it has a separator or starts with `.`, `~` or a drive letter. */
@@ -258,7 +268,7 @@ const layer = Layer.effectDiscard(
               })
               if (refused) return yield* failure(refused)
 
-              const count = state.runs
+              const count = state.runs++
               const resource = `${skill.name}/scripts/${path.relative(path.join(skillRoot, "scripts"), script.file).replaceAll("\\", "/")}`
               yield* permission
                 .assert({
@@ -277,7 +287,6 @@ const layer = Layer.effectDiscard(
                   source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
                 })
                 .pipe(Effect.mapError(() => failure(`Permission to run ${resource} was not given.`)))
-              state.runs = count + 1
 
               const interpreter = python()
               const command = ChildProcess.make(

@@ -25,6 +25,7 @@ const folders: string[] = []
 /** What the permission service decided per assert: the mobile profile over a configured effect. */
 const decisions: string[] = []
 let configured: "allow" | "ask" | "deny" = "ask"
+let permissionDelayMs = 0
 const spawned: Array<{
   command: string
   args: ReadonlyArray<string>
@@ -58,6 +59,7 @@ afterEach(() => {
   decisions.length = 0
   spawned.length = 0
   configured = "ask"
+  permissionDelayMs = 0
   for (const dir of folders.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -74,7 +76,11 @@ const permission = Layer.succeed(
         const effect = effects.includes("deny") ? "deny" : effects.includes("ask") ? "ask" : "allow"
         decisions.push(effect)
         // "ask" stands for a person approving the card.
-        return effect === "deny" ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void
+        return Effect.sleep(Duration.millis(permissionDelayMs)).pipe(
+          Effect.flatMap(() =>
+            effect === "deny" ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void,
+          ),
+        )
       }),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
@@ -302,11 +308,17 @@ describe("RunSkillScriptTool", () => {
   it.live("install scripts ask", () => {
     const skill = skillFolder()
     granted()
+    fs.symlinkSync(
+      path.join(skill, "scripts", "install"),
+      path.join(skill, "scripts", "tools"),
+      process.platform === "win32" ? "junction" : "dir",
+    )
     return withTool(skill, folder("project"), (registry) =>
       Effect.gen(function* () {
-        yield* run(registry, { skill: "docs", script: "install/fonts.py" })
-        expect(decisions).toEqual(["ask"])
-        expect(spawned).toHaveLength(1)
+        for (const script of ["install/fonts.py", "INSTALL/fonts.py", "tools/fonts.py"])
+          yield* run(registry, { skill: "docs", script })
+        expect(decisions).toEqual(["ask", "ask", "ask"])
+        expect(spawned).toHaveLength(3)
       }),
     )
   })
@@ -321,6 +333,24 @@ describe("RunSkillScriptTool", () => {
         expect(decisions.slice(0, RunSkillScriptTool.RUN_CAP).every((effect) => effect === "allow")).toBe(true)
         expect(decisions.at(-1)).toBe("ask")
         expect(decisions).toHaveLength(41)
+      }),
+    )
+  })
+
+  it.live("cap reserves concurrent run slots", () => {
+    const skill = skillFolder()
+    granted()
+    MobileProfile.skillState(sessionID).runs = RunSkillScriptTool.RUN_CAP - 1
+    permissionDelayMs = 5
+    return withTool(skill, folder("project"), (registry) =>
+      Effect.gen(function* () {
+        yield* Effect.all(
+          [1, 2, 3].map(() => run(registry, { skill: "docs", script: "build.py" })),
+          { concurrency: "unbounded" },
+        )
+        expect(decisions.filter((decision) => decision === "allow")).toHaveLength(1)
+        expect(decisions.filter((decision) => decision === "ask")).toHaveLength(2)
+        expect(MobileProfile.skillState(sessionID).runs).toBe(RunSkillScriptTool.RUN_CAP + 2)
       }),
     )
   })
@@ -419,6 +449,11 @@ describe("RunSkillScriptTool real python", () => {
 
 describe("RunSkillScriptTool.python", () => {
   const found = (names: string[]) => (cmd: string) => (names.includes(cmd) ? `C:\\Python\\${cmd}.exe` : null)
+  it.live("memoizes the production interpreter", () =>
+    Effect.sync(() => {
+      expect(RunSkillScriptTool.python()).toBe(RunSkillScriptTool.python())
+    }),
+  )
   it.live("prefers the py launcher, then python, and skips cmd shims", () =>
     Effect.sync(() => {
       // 3.13 and 3.11 but no 3.12: the newest 3.x.
