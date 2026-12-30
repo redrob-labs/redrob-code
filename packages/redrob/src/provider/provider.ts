@@ -120,9 +120,9 @@ export type { ConsoleTiming }
 /**
  * Wraps a console send so each attempt logs one ConsoleTiming line (REVIEW-15 finding 4: the 300 s
  * header timeout and a budgeter re-send both look like a silent first-output wait). `onAttempt`
- * goes to sendConsoleBudgeted. The line is logged at the first output chunk, at the end of a stream
- * without one, or at once for an error response. shortcut: a field name split across two chunks is
- * seen one chunk late; fine at the second scale this measures.
+ * goes to sendConsoleBudgeted. The line is logged at the first output chunk, at the end, error or
+ * cancel of a stream without one, or at once for an error response. Exported for its unit test:
+ * the wrapped fetch only reaches it for the redrob provider.
  */
 export function timeConsoleSend(
   send: (body: string) => Promise<Response>,
@@ -133,8 +133,9 @@ export function timeConsoleSend(
   const timed = async (body: string) => {
     const attempt = current ?? { attempt: 1, bytes: Buffer.byteLength(body), budgeted: false, cutBytes: 0 }
     const sentAt = Date.now()
+    const errorName = (error: unknown) => (error instanceof Error ? error.name : String(error))
     const response = await send(body).catch((error: unknown) => {
-      log({ session, ...attempt, sentAt, error: error instanceof Error ? error.name : String(error) })
+      log({ session, ...attempt, sentAt, error: errorName(error) })
       throw error
     })
     const line = {
@@ -150,21 +151,37 @@ export function timeConsoleSend(
       return response
     }
     let logged = false
-    const done = (firstDeltaMs?: number) => {
+    const done = (extra: Partial<ConsoleTiming> = {}) => {
       if (logged) return
       logged = true
-      log({ ...line, firstDeltaMs })
+      log({ ...line, ...extra })
     }
     const decoder = new TextDecoder()
-    const stream = response.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          if (!logged && CONSOLE_OUTPUT_DELTA.test(decoder.decode(chunk, { stream: true }))) done(Date.now() - sentAt)
-          controller.enqueue(chunk)
-        },
-        flush: () => done(),
-      }),
-    )
+    const reader = response.body.getReader()
+    // The last decoded characters are kept so a field name split across two chunks still matches.
+    let tail = ""
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const part = await reader.read().catch((error: unknown) => {
+          done({ error: errorName(error) })
+          throw error
+        })
+        if (part.done) {
+          done()
+          return controller.close()
+        }
+        if (!logged) {
+          const text = tail + decoder.decode(part.value, { stream: true })
+          if (CONSOLE_OUTPUT_DELTA.test(text)) done({ firstDeltaMs: Date.now() - sentAt })
+          tail = text.slice(-32)
+        }
+        controller.enqueue(part.value)
+      },
+      cancel(reason) {
+        done({ error: errorName(reason ?? "cancelled") })
+        return reader.cancel(reason)
+      },
+    })
     return new Response(stream, { headers: response.headers, status: response.status, statusText: response.statusText })
   }
   return { send: timed, onAttempt: (attempt: ConsoleAttempt) => void (current = attempt) }

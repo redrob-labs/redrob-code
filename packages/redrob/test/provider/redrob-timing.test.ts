@@ -72,6 +72,47 @@ describe("console request timing", () => {
     expect(lines[1]!.firstDeltaMs).toBeUndefined()
   })
 
+  test("a field name split across two chunks still counts as the first delta", async () => {
+    const lines: Provider.ConsoleTiming[] = []
+    const chunks = ['data: {"choices":[{"delta":{"cont', 'ent":"Hello"}}]}\n\n', "data: [DONE]\n\n"]
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+        controller.close()
+      },
+    })
+    const timed = Provider.timeConsoleSend(
+      async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+      "ses_3",
+      (line) => lines.push(line),
+    )
+
+    expect(await (await timed.send(BODY)).text()).toContain("Hello")
+    expect(lines).toHaveLength(1)
+    expect(lines[0]!.firstDeltaMs).toBeGreaterThanOrEqual(0)
+  })
+
+  test("a body stream that errors after headers logs one line with the error name", async () => {
+    const lines: Provider.ConsoleTiming[] = []
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'))
+      },
+      pull(controller) {
+        controller.error(new Error("socket reset"))
+      },
+    })
+    const timed = Provider.timeConsoleSend(
+      async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+      "ses_4",
+      (line) => lines.push(line),
+    )
+
+    await expect((await timed.send(BODY)).text()).rejects.toThrow("socket reset")
+    expect(lines).toEqual([expect.objectContaining({ session: "ses_4", status: 200, error: "Error" })])
+    expect(lines[0]!.firstDeltaMs).toBeUndefined()
+  })
+
   test("a failed send logs the error name", async () => {
     const lines: Provider.ConsoleTiming[] = []
     const timed = Provider.timeConsoleSend(
