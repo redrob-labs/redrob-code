@@ -1,7 +1,7 @@
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
 import { httpClient, path } from "@redrob-code/core/effect/app-node-platform"
 import { NodePath } from "@effect/platform-node"
-import { Effect, Layer, Path, Schema, Context } from "effect"
+import { Effect, Layer, Path, Schema, Context, Stream } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { withTransientReadRetry } from "@/util/effect-http-client"
 import { FSUtil } from "@redrob-code/core/fs-util"
@@ -63,11 +63,13 @@ export const activate = Effect.fn("Discovery.activate")(function* (
       )
       if (!cached) return
       if (!keep) return yield* fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore)
-      yield* fs.remove(lkg, { recursive: true, force: true }).pipe(Effect.ignore)
-      yield* fs.rename(backup, lkg).pipe(
-        Effect.catch(() => fs.remove(backup, { recursive: true, force: true })),
-        Effect.ignore,
-      )
+      // The old last-known-good is set aside, not deleted, until the replaced install is promoted.
+      const prior = `${lkg}.old-${crypto.randomUUID()}`
+      const moved = yield* fs.rename(lkg, prior).pipe(Effect.as(true), Effect.orElseSucceed(() => false))
+      const promoted = yield* fs.rename(backup, lkg).pipe(Effect.as(true), Effect.orElseSucceed(() => false))
+      if (moved && !promoted) yield* fs.rename(prior, lkg).pipe(Effect.ignore)
+      if (!promoted) yield* Effect.logWarning("could not keep the replaced skill install as last-known-good", { root })
+      yield* fs.remove(promoted ? prior : backup, { recursive: true, force: true }).pipe(Effect.ignore)
     }),
   )
 })
@@ -94,9 +96,21 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
 
     const fetchBytes = Effect.fn("Discovery.fetchBytes")(function* (url: string, limit: number) {
       const res = yield* http.execute(HttpClientRequest.get(url))
-      const length = Number(res.headers["content-length"] ?? 0)
-      if (length > limit) return yield* Effect.fail(new Package.PackageError("compressed-bytes", `${length}`))
-      return new Uint8Array(yield* res.arrayBuffer)
+      const length = res.headers["content-length"]
+      const over = () => Effect.fail(new Package.PackageError("compressed-bytes", `${length ?? "stream"} > ${limit}`))
+      if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > limit)) return yield* over()
+      // The header is optional and can lie, so the body itself is read with a cap, never buffered whole first.
+      const chunks: Uint8Array[] = []
+      let size = 0
+      yield* res.stream.pipe(
+        Stream.runForEach((chunk) => {
+          size += chunk.length
+          if (size > limit) return over()
+          chunks.push(chunk)
+          return Effect.void
+        }),
+      )
+      return Buffer.concat(chunks)
     })
 
     /** Resolves an origin-relative package URL; anything outside the index origin is refused. */

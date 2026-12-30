@@ -51,7 +51,7 @@ const fail = (rule: string, detail: string): never => {
 }
 
 const HEX = /^[0-9a-f]{64}$/
-const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/i
+const RESERVED = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)$/i
 
 /** Lowercase hex SHA-256 of bytes. */
 export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
@@ -200,7 +200,8 @@ export const verifyPackage = async (bytes: Uint8Array, expect: Expect): Promise<
       checkPath(entry.filename)
       if (seen.has(entry.filename)) fail("duplicate", entry.filename)
       seen.add(entry.filename)
-      const key = entry.filename.normalize("NFC").toLowerCase()
+      // Same fold as the Console packer (apps/web/scripts/lib/skill-package.mjs): upper then lower folds ß, ς and ſ.
+      const key = entry.filename.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC")
       if (folded.has(key)) fail("collision", entry.filename)
       folded.add(key)
       if (ENGINE_FILES.includes(key)) fail("reserved", entry.filename)

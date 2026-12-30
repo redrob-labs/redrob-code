@@ -100,9 +100,18 @@ export const makeZip = (entries: ZipEntry[], options: ZipOptions = {}) => {
 
 export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
+interface Manifest {
+  schema: number
+  name: string
+  version: string
+  execution: string
+  capabilities: string[]
+  files: { path: string; sha256: string; bytes: number }[]
+}
+
 export interface PackageOptions {
   /** Edits the generated manifest before it is zipped. */
-  manifest?: (manifest: Record<string, any>) => Record<string, any>
+  manifest?: (manifest: Manifest) => Record<string, unknown>
   /** Extra entries appended after the listed files (not in the manifest). */
   extra?: ZipEntry[]
 }
@@ -120,7 +129,7 @@ export const makePackage = (
       const data = bytesOf(files[path])
       return { path, sha256: sha256(data), bytes: data.length }
     })
-  const base = { schema: 1, name, version, execution: "either", capabilities: [], files: rows }
+  const base: Manifest = { schema: 1, name, version, execution: "either", capabilities: [], files: rows }
   const manifest = options.manifest ? options.manifest(base) : base
   const entries: ZipEntry[] = [
     { name: ".redrob-package.json", data: JSON.stringify(manifest) },

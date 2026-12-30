@@ -36,7 +36,7 @@ const publish = (
   name: string,
   version: string,
   body: string,
-  options: { pkg?: boolean; record?: "match" | "mismatch"; status?: number } = {},
+  options: { pkg?: boolean; record?: "match" | "mismatch" | "oversized"; status?: number } = {},
 ) => {
   const files = { "SKILL.md": body, "references/a.md": `ref ${version}` }
   const built = makePackage(name, version, files)
@@ -54,8 +54,10 @@ const publish = (
             schema: 1,
             name,
             version,
-            digest: options.record === "match" ? digest : `sha256:${"0".repeat(64)}`,
+            digest: options.record === "mismatch" ? `sha256:${"0".repeat(64)}` : digest,
             classes: {},
+            // Past the 1 MiB record limit; served chunked, with no content-length header.
+            ...(options.record === "oversized" && { pad: "x".repeat(1536 * 1024) }),
           },
   })
 }
@@ -92,6 +94,17 @@ beforeAll(async () => {
       if (root === "skill-packages") {
         const s = state.get(rest[0])
         if (!s?.zip || rest[1] !== s.version) return new Response("Not Found", { status: 404 })
+        if (rest[2] === "record.json" && s.record?.pad) {
+          const body = new TextEncoder().encode(JSON.stringify(s.record))
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                for (let at = 0; at < body.length; at += 64 * 1024) controller.enqueue(body.slice(at, at + 64 * 1024))
+                controller.close()
+              },
+            }),
+          )
+        }
         if (rest[2] === "record.json") return Response.json(s.record)
         bump(hits.zip, rest[0])
         if (s.status) return new Response("boom", { status: s.status })
@@ -137,6 +150,18 @@ describe("Discovery.pull with packages", () => {
       expect(yield* text(path.join(root, "SKILL.md"))).toBe("# No record")
       expect(yield* exists(path.join(root, ".redrob-cert.json"))).toBe(false)
       state.delete("pkg-norecord")
+    }),
+  )
+
+  it.live("refuses a certification record past its byte limit when the response has no length", () =>
+    Effect.gen(function* () {
+      publish("pkg-bigrecord", "1", "# Big record", { record: "oversized" })
+      const discovery = yield* Discovery.Service
+      yield* discovery.pull(base)
+      const root = path.join(cacheDir, "pkg-bigrecord")
+      expect(yield* text(path.join(root, "SKILL.md"))).toBe("# Big record")
+      expect(yield* exists(path.join(root, ".redrob-cert.json"))).toBe(false)
+      state.delete("pkg-bigrecord")
     }),
   )
 
@@ -261,6 +286,30 @@ describe("Discovery.activate", () => {
       const result = yield* Effect.exit(Discovery.activate(failing(fs, staging), root, staging, true))
       expect(result._tag).toBe("Failure")
       expect(yield* text(path.join(root, "SKILL.md"))).toBe("# Good")
+    }),
+  )
+
+  it.live("keeps the existing last-known-good copy when promoting the replaced install fails", () =>
+    Effect.gen(function* () {
+      const fs = yield* FSUtil.Service
+      const root = path.join(dir, "d")
+      const lkg = `${root}.lkg`
+      const staging = `${root}.tmp-x`
+      yield* write(path.join(lkg, "SKILL.md"), "# One")
+      yield* write(path.join(root, "SKILL.md"), "# Two")
+      yield* write(path.join(staging, "SKILL.md"), "# Three")
+      const promotionFails: FSUtil.Interface = {
+        ...fs,
+        rename: (from, to) =>
+          to === lkg && from.startsWith(`${root}.old-`)
+            ? Effect.fail(new Error("rename failed") as never)
+            : fs.rename(from, to),
+      }
+      yield* Discovery.activate(promotionFails, root, staging, true)
+      expect(yield* text(path.join(root, "SKILL.md"))).toBe("# Three")
+      expect(yield* text(path.join(lkg, "SKILL.md"))).toBe("# One")
+      const left = yield* Effect.promise(() => Array.fromAsync(new Bun.Glob("d*").scan({ cwd: dir, onlyFiles: false })))
+      expect(left.sort()).toEqual(["d", "d.lkg"])
     }),
   )
 

@@ -62,6 +62,10 @@ describe("Package.verifyPackage", () => {
     test("reserved name with extension", () => one({ name: "CON.md" }, "reserved"))
     test("reserved name in a folder", () => one({ name: "refs/lpt1" }, "reserved"))
     test("reserved COM port", () => one({ name: "com9.txt" }, "reserved"))
+    test("COM0 and LPT0 are not reserved", async () => {
+      const pkg = makePackage("demo", "1", { "SKILL.md": "# Demo", "COM0.txt": "c", "refs/lpt0.md": "l" })
+      await Package.verifyPackage(pkg.zip, { name: "demo", version: "1", digest: pkg.digest, bytes: pkg.bytes })
+    })
     test("trailing dot", () => one({ name: "a." }, "trailing"))
     test("trailing space in folder", () => one({ name: "dir /a.md" }, "trailing"))
     test("depth over 12", () => one({ name: `${"d/".repeat(12)}x.md` }, "depth"))
@@ -81,6 +85,19 @@ describe("Package.verifyPackage", () => {
         ]),
         "collision",
       ))
+    const pair = (a: string, b: string) =>
+      rejects(
+        makeZip([
+          { name: "SKILL.md", data: "# Demo" },
+          { name: a, data: "a" },
+          { name: b, data: "b" },
+        ]),
+        "collision",
+      )
+    test("full case-fold collision: sharp s", () => pair("Stra\u00dfe.md", "STRASSE.md"))
+    test("full case-fold collision: capital and final sigma", () => pair("\u03a3.md", "\u03c2.md"))
+    test("full case-fold collision: final sigma and sigma", () => pair("\u03c2.md", "\u03c3.md"))
+    test("full case-fold collision: long s", () => pair("\u017f.md", "s.md"))
   })
 
   describe("format", () => {
@@ -172,7 +189,7 @@ describe("Package.verifyPackage", () => {
         {
           manifest: (m) => ({
             ...m,
-            files: m.files.map((f: any) => (f.path === "a.md" ? { ...f, sha256: sha256(new Uint8Array([9])) } : f)),
+            files: m.files.map((f) => (f.path === "a.md" ? { ...f, sha256: sha256(new Uint8Array([9])) } : f)),
           }),
         },
       )
@@ -184,7 +201,7 @@ describe("Package.verifyPackage", () => {
         "1",
         { "SKILL.md": "# Demo", "a.md": "a" },
         {
-          manifest: (m) => ({ ...m, files: m.files.map((f: any) => (f.path === "a.md" ? { ...f, bytes: 2 } : f)) }),
+          manifest: (m) => ({ ...m, files: m.files.map((f) => (f.path === "a.md" ? { ...f, bytes: 2 } : f)) }),
         },
       )
       return rejects(bad.zip, "file-size")
