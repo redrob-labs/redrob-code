@@ -7,7 +7,9 @@ import * as OpenAICompatibleChat from "@redrob-code/llm/protocols/openai-compati
 import * as OpenAIResponses from "@redrob-code/llm/protocols/openai-responses"
 import { Auth, type AnyRoute, type TransportDef, type TransportRuntime } from "@redrob-code/llm/route"
 import { Context, Effect, Layer, Schema, Stream } from "effect"
+import { HttpClientRequest } from "effect/unstable/http"
 import { produce } from "immer"
+import { gzipSync } from "node:zlib"
 import { Catalog } from "../../catalog"
 import { Credential } from "../../credential"
 import { Integration } from "../../integration"
@@ -151,6 +153,43 @@ const bodyBytes = (prepared: object) => {
   return body instanceof Uint8Array ? body.byteLength : 0
 }
 
+/** Console bodies smaller than this go plain: gzip would save little upload time. */
+export const CONSOLE_GZIP_MIN_BYTES = 8 * 1024
+
+/**
+ * The prepared console request with its body gzipped (`content-encoding: gzip`; the console's JSON
+ * body parser inflates it), or undefined when the body is small or does not shrink. 270 KB of
+ * session JSON is about 69 KB on the wire (PLAN-CODE-SPEED-v4 E3).
+ */
+const gzipped = <Prepared extends object>(prepared: Prepared) => {
+  if (!("request" in prepared)) return undefined
+  const request = prepared.request as HttpClientRequest.HttpClientRequest
+  const body = request.body
+  if (body._tag !== "Uint8Array" || body.body.byteLength < CONSOLE_GZIP_MIN_BYTES) return undefined
+  const wire = gzipSync(body.body)
+  if (wire.byteLength >= body.body.byteLength) return undefined
+  const next = request.pipe(
+    HttpClientRequest.bodyUint8Array(wire, body.contentType),
+    HttpClientRequest.setHeader("content-encoding", "gzip"),
+  )
+  return { prepared: { ...prepared, request: next } as Prepared, bytes: wire.byteLength }
+}
+
+/**
+ * Whether the console (or a proxy in front of it) refused the gzipped body: 415 from an encoding it
+ * does not inflate, or 400 from its JSON parser reading raw gzip bytes after a proxy stripped the
+ * header. The console's error filter keeps body-parser's message (it names the gzip magic byte
+ * \u001f) but not its `entity.parse.failed` type, so both are accepted.
+ */
+const compressionRefused = (error: unknown) => {
+  if (!(error instanceof LLMError) || !("http" in error.reason)) return false
+  const status = error.reason.http?.response?.status
+  if (status === 415) return true
+  if (status !== 400) return false
+  const body = error.reason.http?.body ?? ""
+  return body.includes("entity.parse.failed") || (/JSON/.test(body) && /\\u001f|\u001f/i.test(body))
+}
+
 // Console requests are shrunk to the console's byte limit and the model's learned character limit
 // before they are sent, and a step whose images the selected model cannot take goes to a vision model
 // for that one request (routeConsoleBody). When the console reports the model's character limit, it is
@@ -163,9 +202,16 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
   type Input = Parameters<TransportDef<Body, Prepared, unknown>["prepare"]>[0]
   // The unbudgeted input each prepared request came from, the model id it was sent to, and the
   // character limit it was already budgeted to, for the one re-send.
+  // A gzipped request also keeps its plain twin, for the one plain re-send when compression is refused.
   const inputs = new WeakMap<
     Prepared,
-    { input: Input; model: string | undefined; chars: number | undefined; attempt: ConsoleAttempt }
+    {
+      input: Input
+      model: string | undefined
+      chars: number | undefined
+      attempt: ConsoleAttempt
+      plain?: Prepared
+    }
   >()
   const modelOf = (body: unknown) =>
     body !== null && typeof body === "object" && "model" in body && typeof body.model === "string"
@@ -177,18 +223,28 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
       if (route.switched) yield* Effect.logInfo(describeConsoleSwitch(route.switched))
       const prepared = yield* transport.prepare({ ...input, body: route.body })
       const model = modelOf(route.body)
-      inputs.set(prepared, {
+      // Budgets, routing and `bytes` stay in plain bytes; only `wireBytes` is what went out.
+      const bytes = bodyBytes(prepared)
+      const sent = {
         input,
         model,
         chars: limit?.charsByModel?.[model ?? ""] ?? consoleCharLimit(model),
         attempt: {
           attempt,
-          bytes: bodyBytes(prepared),
+          bytes,
           budgeted: route.body !== input.body,
           cutBytes: route.cutBytes,
         },
+      }
+      inputs.set(prepared, { ...sent, attempt: { ...sent.attempt, wireBytes: bytes, encoding: "identity" } })
+      const compressed = gzipped(prepared)
+      if (compressed === undefined) return prepared
+      inputs.set(compressed.prepared, {
+        ...sent,
+        attempt: { ...sent.attempt, wireBytes: compressed.bytes, encoding: "gzip" },
+        plain: prepared,
       })
-      return prepared
+      return compressed.prepared
     })
   // One "console request timing" line per send, the same fields as the V1 fetch wrapper
   // (packages/redrob/src/provider/provider.ts timeConsoleSend). shortcut: the executor's own
@@ -233,25 +289,29 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
   return {
     ...transport,
     prepare: (input) => prepare(input),
-    frames: (prepared, request, runtime) => {
+    frames: (first, request, runtime) => {
       let started = false
-      return timed(prepared, request, runtime).pipe(
-        Stream.tap(() => Effect.sync(() => void (started = true))),
-        Stream.catch((error) => {
-          const sent = inputs.get(prepared)
-          const limit = started || sent === undefined ? undefined : consoleLengthLimit(error)
-          const model = sent?.model
-          if (sent === undefined || limit === undefined || model === undefined) return Stream.fail(error)
-          // Already budgeted to this limit: re-sending would send the same body.
-          if (sent.chars === limit) return Stream.fail(error)
-          const remembered = rememberConsoleCharLimit(model, limit)
-          return Stream.unwrap(
-            prepare(sent.input, remembered ? undefined : { charsByModel: { [model]: limit } }, 2).pipe(
-              Effect.map((next) => timed(next, request, runtime)),
-            ),
-          )
-        }),
-      )
+      const send = (prepared: Prepared): ReturnType<TransportDef<Body, Prepared, unknown>["frames"]> =>
+        timed(prepared, request, runtime).pipe(
+          Stream.tap(() => Effect.sync(() => void (started = true))),
+          Stream.catch((error) => {
+            const sent = inputs.get(prepared)
+            // Compression refused before any frame arrived: the same request once more, plain.
+            if (!started && sent?.plain !== undefined && compressionRefused(error)) return send(sent.plain)
+            const limit = started || sent === undefined ? undefined : consoleLengthLimit(error)
+            const model = sent?.model
+            if (sent === undefined || limit === undefined || model === undefined) return Stream.fail(error)
+            // Already budgeted to this limit: re-sending would send the same body.
+            if (sent.chars === limit) return Stream.fail(error)
+            const remembered = rememberConsoleCharLimit(model, limit)
+            return Stream.unwrap(
+              prepare(sent.input, remembered ? undefined : { charsByModel: { [model]: limit } }, 2).pipe(
+                Effect.map((next) => timed(next, request, runtime)),
+              ),
+            )
+          }),
+        )
+      return send(first)
     },
   }
 }
@@ -360,4 +420,8 @@ export const locationLayer = Layer.effect(
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer: locationLayer, deps: () => [Catalog.node, Integration.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer: locationLayer,
+  deps: () => [Catalog.node, Integration.node],
+})
