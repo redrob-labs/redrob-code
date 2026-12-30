@@ -68,8 +68,8 @@ test("Console gpt-5 models send no camelCase Responses-only fields on the wire",
   expect(body["include"]).toBeUndefined()
   expect(body["reasoningSummary"]).toBeUndefined()
   expect(body["reasoning_summary"]).toBeUndefined()
-  // The supported knob still reaches Console with its documented wire name.
-  expect(body["reasoning_effort"]).toBe("medium")
+  // The console takes `thinking`, not `reasoning_effort` (092ebb11ad).
+  expect(body["reasoning_effort"]).toBeUndefined()
 })
 
 test("real OpenAI gpt-5 models still send prompt caching and encrypted reasoning", async () => {

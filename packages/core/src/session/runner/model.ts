@@ -1,11 +1,11 @@
 export * as SessionRunnerModel from "./model"
 
 import { makeLocationNode } from "../../effect/app-node"
-import { LLMError, type Model } from "@redrob-code/llm"
+import { LLMError, type LLMRequest, type Model } from "@redrob-code/llm"
 import * as AnthropicMessages from "@redrob-code/llm/protocols/anthropic-messages"
 import * as OpenAICompatibleChat from "@redrob-code/llm/protocols/openai-compatible-chat"
 import * as OpenAIResponses from "@redrob-code/llm/protocols/openai-responses"
-import { Auth, type AnyRoute, type TransportDef } from "@redrob-code/llm/route"
+import { Auth, type AnyRoute, type TransportDef, type TransportRuntime } from "@redrob-code/llm/route"
 import { Context, Effect, Layer, Schema, Stream } from "effect"
 import { produce } from "immer"
 import { Catalog } from "../../catalog"
@@ -13,12 +13,16 @@ import { Credential } from "../../credential"
 import { Integration } from "../../integration"
 import { ModelV2 } from "../../model"
 import {
+  CONSOLE_OUTPUT_DELTA,
   consoleCharLimit,
+  consoleRequestId,
   describeConsoleSwitch,
   parseConsoleCharLimit,
   rememberConsoleCharLimit,
   routeConsoleBody,
+  type ConsoleAttempt,
   type ConsoleRouteBudget,
+  type ConsoleTiming,
 } from "../../plugin/provider/redrob-body-budget"
 import { ProviderV2 } from "../../provider"
 import { SessionSchema } from "../schema"
@@ -141,6 +145,12 @@ const consoleLengthLimit = (error: unknown) => {
   return parseConsoleCharLimit(error.reason.http?.body ?? error.reason.message)
 }
 
+/** Bytes of a prepared HTTP request's body (HttpBody `Uint8Array`), else 0. */
+const bodyBytes = (prepared: object) => {
+  const body = "request" in prepared ? (prepared.request as { body?: { body?: unknown } }).body?.body : undefined
+  return body instanceof Uint8Array ? body.byteLength : 0
+}
+
 // Console requests are shrunk to the console's byte limit and the model's learned character limit
 // before they are sent, and a step whose images the selected model cannot take goes to a vision model
 // for that one request (routeConsoleBody). When the console reports the model's character limit, it is
@@ -153,26 +163,79 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
   type Input = Parameters<TransportDef<Body, Prepared, unknown>["prepare"]>[0]
   // The unbudgeted input each prepared request came from, the model id it was sent to, and the
   // character limit it was already budgeted to, for the one re-send.
-  const inputs = new WeakMap<Prepared, { input: Input; model: string | undefined; chars: number | undefined }>()
+  const inputs = new WeakMap<
+    Prepared,
+    { input: Input; model: string | undefined; chars: number | undefined; attempt: ConsoleAttempt }
+  >()
   const modelOf = (body: unknown) =>
     body !== null && typeof body === "object" && "model" in body && typeof body.model === "string"
       ? body.model
       : undefined
-  const prepare = (input: Input, limit?: ConsoleRouteBudget) =>
+  const prepare = (input: Input, limit?: ConsoleRouteBudget, attempt = 1) =>
     Effect.gen(function* () {
       const route = routeConsoleBody(input.body, limit)
       if (route.switched) yield* Effect.logInfo(describeConsoleSwitch(route.switched))
       const prepared = yield* transport.prepare({ ...input, body: route.body })
       const model = modelOf(route.body)
-      inputs.set(prepared, { input, model, chars: limit?.charsByModel?.[model ?? ""] ?? consoleCharLimit(model) })
+      inputs.set(prepared, {
+        input,
+        model,
+        chars: limit?.charsByModel?.[model ?? ""] ?? consoleCharLimit(model),
+        attempt: {
+          attempt,
+          bytes: bodyBytes(prepared),
+          budgeted: route.body !== input.body,
+          cutBytes: route.cutBytes,
+        },
+      })
       return prepared
     })
+  // One "console request timing" line per send, the same fields as the V1 fetch wrapper
+  // (packages/redrob/src/provider/provider.ts timeConsoleSend). shortcut: the executor's own
+  // 429/5xx retries happen inside one execute, so headersMs includes them.
+  const timed = (prepared: Prepared, request: LLMRequest, runtime: TransportRuntime) => {
+    const sent = inputs.get(prepared)
+    if (sent === undefined) return transport.frames(prepared, request, runtime)
+    const sentAt = Date.now()
+    let line: ConsoleTiming = { session: request.http?.headers?.["X-Session-Id"], ...sent.attempt, sentAt }
+    let logged = false
+    const log = (extra: Partial<ConsoleTiming> = {}) =>
+      Effect.suspend(() => {
+        if (logged) return Effect.void
+        logged = true
+        return Effect.logInfo("console request timing", { ...line, ...extra })
+      })
+    const responded = (status: number | undefined, header: (name: string) => string | undefined) =>
+      Effect.sync(() => {
+        line = { ...line, headersMs: Date.now() - sentAt, status, requestId: consoleRequestId(header) }
+      })
+    const http = {
+      ...runtime.http,
+      execute: (outgoing: Parameters<TransportRuntime["http"]["execute"]>[0]) =>
+        runtime.http.execute(outgoing).pipe(
+          Effect.tap((response) => responded(response.status, (name) => response.headers[name])),
+          Effect.tapError((error) => {
+            const response = "http" in error.reason ? error.reason.http?.response : undefined
+            return response ? responded(response.status, (name) => response.headers[name]) : Effect.void
+          }),
+        ),
+    }
+    return transport.frames(prepared, request, { ...runtime, http }).pipe(
+      Stream.tap((frame) =>
+        typeof frame === "string" && CONSOLE_OUTPUT_DELTA.test(frame)
+          ? log({ firstDeltaMs: Date.now() - sentAt })
+          : Effect.void,
+      ),
+      Stream.tapError((error) => log({ error: error.reason._tag })),
+      Stream.ensuring(log()),
+    )
+  }
   return {
     ...transport,
     prepare: (input) => prepare(input),
     frames: (prepared, request, runtime) => {
       let started = false
-      return transport.frames(prepared, request, runtime).pipe(
+      return timed(prepared, request, runtime).pipe(
         Stream.tap(() => Effect.sync(() => void (started = true))),
         Stream.catch((error) => {
           const sent = inputs.get(prepared)
@@ -183,8 +246,8 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
           if (sent.chars === limit) return Stream.fail(error)
           const remembered = rememberConsoleCharLimit(model, limit)
           return Stream.unwrap(
-            prepare(sent.input, remembered ? undefined : { charsByModel: { [model]: limit } }).pipe(
-              Effect.map((next) => transport.frames(next, request, runtime)),
+            prepare(sent.input, remembered ? undefined : { charsByModel: { [model]: limit } }, 2).pipe(
+              Effect.map((next) => timed(next, request, runtime)),
             ),
           )
         }),

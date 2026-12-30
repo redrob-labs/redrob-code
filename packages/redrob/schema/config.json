@@ -684,6 +684,10 @@
           "type": "integer",
           "maximum": 9007199254740991,
           "description": "Timeout in ms for MCP server requests. Defaults to 5000 (5 seconds) if not specified."
+        },
+        "pool": {
+          "type": "boolean",
+          "description": "Share one connection to this server across every directory the engine serves. Defaults to true; set to false to keep one connection per directory."
         }
       },
       "required": [

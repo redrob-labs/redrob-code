@@ -798,7 +798,10 @@ const scenarios: Scenario[] = [
     .at((ctx) => ({ path: "/api/clients", headers: ctx.headers(), body: { app: "httpapi", pid: 4242 } }))
     .json(200, (body) => {
       object(body)
-      check(typeof body.id === "string" && body.app === "httpapi" && body.pid === 4242, "the attachment should be echoed with an id")
+      check(
+        typeof body.id === "string" && body.app === "httpapi" && body.pid === 4242,
+        "the attachment should be echoed with an id",
+      )
     }),
   http.protected
     .post("/api/clients/{clientID}/heartbeat", "v2.clients.heartbeat")
@@ -866,14 +869,8 @@ const scenarios: Scenario[] = [
     .mutating()
     .at((ctx) => ({ path: "/desk/enable", headers: ctx.headers(), body: { enabled: false } }))
     .status(503, undefined, "status"),
-  http.protected
-    .post("/desk/login", "v2.desk.login")
-    .mutating()
-    .status(503, undefined, "status"),
-  http.protected
-    .post("/desk/logout", "v2.desk.logout")
-    .mutating()
-    .status(503, undefined, "status"),
+  http.protected.post("/desk/login", "v2.desk.login").mutating().status(503, undefined, "status"),
+  http.protected.post("/desk/logout", "v2.desk.logout").mutating().status(503, undefined, "status"),
   http.protected
     .post("/desk/pending/{code}/approve", "v2.desk.approve")
     .mutating()
@@ -1499,6 +1496,13 @@ const scenarios: Scenario[] = [
     }))
     .json(200, (body, ctx) => {
       check(stable(body) === stable(ctx.state.todos), "todos should match seeded state")
+    }),
+  http.protected
+    .get("/session/{sessionID}/goal", "session.goal")
+    .seeded((ctx) => ctx.session({ title: "Goal session" }))
+    .at((ctx) => ({ path: route("/session/{sessionID}/goal", { sessionID: ctx.state.id }), headers: ctx.headers() }))
+    .json(200, (body) => {
+      check(body === null, "a session without /goal should have no goal")
     }),
   http.protected
     .get("/session/{sessionID}/diff", "session.diff")

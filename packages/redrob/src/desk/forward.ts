@@ -111,6 +111,8 @@ export const FEATURES = [
   "skills.push",
   "routine",
   "snapshot",
+  // The permission reply route takes `always`: "allow this folder for this run" (MobileProfile.grant).
+  "session-folder-grant",
 ] as const
 
 /** `POST /pty`: a terminal in the work folder, `{ command?, args?, cwd?, title? }`, nothing else. */
@@ -178,7 +180,8 @@ export const ROUTES: readonly Route[] = [
     path: new RegExp(`^/api/session/${ID}/permission/${ID}/reply$`),
     body: (body) => {
       const reply = (body as { reply?: unknown } | undefined)?.reply
-      return reply === "once" || reply === "reject"
+      // `always` on a device grants an outside folder for the session's run, never a saved rule (core permission.ts).
+      return reply === "once" || reply === "always" || reply === "reject"
     },
   },
   // The agent's questions (the `question` tool): the device lists, answers or dismisses them, or the
@@ -1153,6 +1156,7 @@ export class Forwarder {
     ) {
       void this.notify("approval", sessionID).catch(() => undefined)
     }
+    if (event.type === "session.deleted" && sessionID) MobileProfile.clearGrant(sessionID)
     if (event.type === "session.deleted" && sessionID)
       void this.skills.remove(sessionID).catch((error: unknown) =>
         this.log(`skill folder cleanup failed: ${error instanceof Error ? error.message : String(error)}`),

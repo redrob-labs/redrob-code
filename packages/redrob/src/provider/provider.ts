@@ -44,7 +44,13 @@ import {
   consoleModelID,
   type ConsoleModelInfo,
 } from "@redrob-code/core/plugin/provider/redrob-constants"
-import { sendConsoleBudgeted } from "@redrob-code/core/plugin/provider/redrob-body-budget"
+import {
+  CONSOLE_OUTPUT_DELTA,
+  consoleRequestId,
+  sendConsoleBudgeted,
+  type ConsoleAttempt,
+  type ConsoleTiming,
+} from "@redrob-code/core/plugin/provider/redrob-body-budget"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
@@ -107,6 +113,80 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
     status: res.status,
     statusText: res.statusText,
   })
+}
+
+export type { ConsoleTiming }
+
+/**
+ * Wraps a console send so each attempt logs one ConsoleTiming line (REVIEW-15 finding 4: the 300 s
+ * header timeout and a budgeter re-send both look like a silent first-output wait). `onAttempt`
+ * goes to sendConsoleBudgeted. The line is logged at the first output chunk, at the end, error or
+ * cancel of a stream without one, or at once for an error response. Exported for its unit test:
+ * the wrapped fetch only reaches it for the redrob provider.
+ */
+export function timeConsoleSend(
+  send: (body: string) => Promise<Response>,
+  session: string | undefined,
+  log: (timing: ConsoleTiming) => void,
+) {
+  let current: ConsoleAttempt | undefined
+  const timed = async (body: string) => {
+    const attempt = current ?? { attempt: 1, bytes: Buffer.byteLength(body), budgeted: false, cutBytes: 0 }
+    const sentAt = Date.now()
+    const errorName = (error: unknown) => (error instanceof Error ? error.name : String(error))
+    const response = await send(body).catch((error: unknown) => {
+      log({ session, ...attempt, sentAt, error: errorName(error) })
+      throw error
+    })
+    const line = {
+      session,
+      ...attempt,
+      sentAt,
+      headersMs: Date.now() - sentAt,
+      status: response.status,
+      requestId: consoleRequestId((name) => response.headers.get(name)),
+    }
+    if (!response.ok || !response.body) {
+      log(line)
+      return response
+    }
+    let logged = false
+    const done = (extra: Partial<ConsoleTiming> = {}) => {
+      if (logged) return
+      logged = true
+      log({ ...line, ...extra })
+    }
+    const decoder = new TextDecoder()
+    const reader = response.body.getReader()
+    let carry = ""
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const part = await reader.read().catch((error: unknown) => {
+          done({ error: errorName(error) })
+          throw error
+        })
+        if (part.done) {
+          done()
+          return controller.close()
+        }
+        if (!logged) {
+          const text = carry + decoder.decode(part.value, { stream: true })
+          const complete = text.lastIndexOf("\n") + 1
+          if (complete && CONSOLE_OUTPUT_DELTA.test(text.slice(0, complete))) {
+            done({ firstDeltaMs: Date.now() - sentAt })
+          }
+          carry = text.slice(complete)
+        }
+        controller.enqueue(part.value)
+      },
+      cancel(reason) {
+        done({ error: errorName(reason ?? "cancelled") })
+        return reader.cancel(reason)
+      },
+    })
+    return new Response(stream, { headers: response.headers, status: response.status, statusText: response.statusText })
+  }
+  return { send: timed, onAttempt: (attempt: ConsoleAttempt) => void (current = attempt) }
 }
 
 function timeoutController(ms: number) {
@@ -1473,6 +1553,8 @@ const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
+    // The SDK fetch wrappers below are plain async; this runs their log lines on the engine's loggers.
+    const logBridge = yield* EffectBridge.make()
 
     const state = yield* InstanceState.make<State>(() =>
       Effect.gen(function* () {
@@ -2001,9 +2083,15 @@ const layer = Layer.effect(
           // conversation at N characters (400 "longer than this model accepts"). Every console
           // request (compaction included) is shrunk to both limits here, and re-sent once with the
           // character limit the model reports. See packages/core/src/plugin/provider/redrob-body-budget.ts.
+          const consoleSend = (body: string) => {
+            const timed = timeConsoleSend(send, new Headers(opts.headers).get("x-session-id") ?? undefined, (line) =>
+              logBridge.fork(Effect.logInfo("console request timing", line)),
+            )
+            return sendConsoleBudgeted(body, timed.send, undefined, timed.onAttempt)
+          }
           const res = await (
             model.providerID === "redrob" && typeof opts.body === "string" && opts.method === "POST"
-              ? sendConsoleBudgeted(opts.body, send)
+              ? consoleSend(opts.body)
               : send(opts.body)
           ).finally(() => headerTimeoutCtl?.clear())
 

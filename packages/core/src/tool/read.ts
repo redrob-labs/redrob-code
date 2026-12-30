@@ -67,6 +67,8 @@ const layer = Layer.effectDiscard(
               if (external)
                 yield* permission.assert({
                   ...LocationMutation.externalDirectoryPermission(external),
+                  // A read, so a configured allow (the skill roots) holds on a device too (permission/mobile.ts).
+                  metadata: { intent: "read" },
                   sessionID: context.sessionID,
                   agent: context.agent,
                   source,

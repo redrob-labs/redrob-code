@@ -1,14 +1,26 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import {
+  type CallToolRequest,
+  type CallToolResult,
   CallToolResultSchema,
   ListToolsResultSchema,
   ToolSchema,
   type Tool as MCPToolDef,
 } from "@modelcontextprotocol/sdk/types.js"
+import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js"
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai"
 import { Effect } from "effect"
 
 const DEFAULT_TIMEOUT = 30_000
+
+/** Calls a tool on an MCP server; the MCP service's caller reconnects first when the connection has dropped. */
+export interface Caller {
+  callTool(
+    params: CallToolRequest["params"],
+    resultSchema: typeof CallToolResultSchema,
+    options?: RequestOptions,
+  ): Promise<CallToolResult>
+}
 const MAX_LIST_PAGES = 1_000
 
 const TolerantListToolsResultSchema = ListToolsResultSchema.extend({
@@ -39,7 +51,7 @@ export function defs(client: Client, timeout?: number) {
   return listTools(client, timeout ?? DEFAULT_TIMEOUT).pipe(Effect.catch(() => Effect.void))
 }
 
-export function convertTool(mcpTool: MCPToolDef, client: Client, timeout?: number): Tool {
+export function convertTool(mcpTool: MCPToolDef, client: Caller, timeout?: number): Tool {
   const inputSchema: JSONSchema7 = {
     ...(mcpTool.inputSchema as JSONSchema7),
     type: "object",

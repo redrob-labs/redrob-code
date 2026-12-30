@@ -56,6 +56,10 @@ export const Remote = Schema.Struct({
   timeout: Schema.optional(PositiveInt).annotate({
     description: "Timeout in ms for MCP server requests. Defaults to 5000 (5 seconds) if not specified.",
   }),
+  pool: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Share one connection to this server across every directory the engine serves. Defaults to true; set to false to keep one connection per directory.",
+  }),
 }).annotate({ identifier: "McpRemoteConfig" })
 export type Remote = Schema.Schema.Type<typeof Remote>
 

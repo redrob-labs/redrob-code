@@ -2,9 +2,9 @@
 
 기능은 https://redrob.ai/llms.txt 를 읽어
 
-Redrob Code: the engine behind Redrob Cowork. It is consumed as a pinned
-version rather than a branch — `constants.json` in `redrob-cowork` names the release the desktop app
-ships, so **a change here reaches users only through a release and a pin bump**, never by merging.
+Redrob Code: the engine, CLI and TUI, and Redrob Drive (`redrob drive`, the tray and the desk relay
+that let Redrob Chat work with a PC's files). Redrob Desktop is discontinued (2026-12-11), so nothing
+pins this repo any more: **a change here reaches users only through a release**, never by merging.
 
 Per-package instructions live beside the code they describe and are more specific than this file.
 There are ten of them; list them with `git ls-files | grep 'AGENTS.md$'`. **Read the nearest one
@@ -54,9 +54,9 @@ Full detail in `docs/BRANCHING.md`.
 ## Verification
 
 - **Use the pinned bun.** `packageManager` names it, and the version matters more than it looks:
-  bun 1.3.14 fails a stale lockfile with `lockfile had changes, but lockfile is frozen`, while 1.4.2
-  prints `note: skipped 1 workspace listed in bun.lock but not on disk` and continues. A defect that
-  only the pinned version reports is invisible to anyone running a newer one.
+  bun 1.3.14 (the pin before 1.4.4) failed a stale lockfile with `lockfile had changes, but lockfile
+  is frozen`, while 1.4.2 printed `note: skipped 1 workspace listed in bun.lock but not on disk` and
+  continued. A defect that only the pinned version reports is invisible to anyone running a newer one.
 - `bun install --frozen-lockfile` is a real gate, not a formality. Delete a workspace and the
   lockfile must be regenerated in the same change.
 - The `pre-push` hook runs `bun typecheck` and asserts the bun version satisfies `^`packageManager``.

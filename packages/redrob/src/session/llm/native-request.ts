@@ -1,5 +1,5 @@
 import type { JsonSchema, LLMRequest, ProviderMetadata } from "@redrob-code/llm"
-import { LLM, Message, SystemPart, ToolCallPart, ToolDefinition, ToolResultPart } from "@redrob-code/llm"
+import { CacheHint, LLM, Message, SystemPart, ToolCallPart, ToolDefinition, ToolResultPart } from "@redrob-code/llm"
 import {
   AmazonBedrock,
   Anthropic,
@@ -34,6 +34,14 @@ export type RequestInput = {
   readonly headers?: Record<string, string>
 }
 
+// The breakpoint ProviderTransform's applyCaching placed (`openaiCompatible.cache_control`), as the
+// canonical hint the redrob OpenAI Chat lowering turns back into `cache_control`. `carry` is false for
+// every other provider, so their requests stay as they were.
+const cache = (carry: boolean, options: unknown) =>
+  carry && isRecord(options) && isRecord(options.openaiCompatible) && isRecord(options.openaiCompatible.cache_control)
+    ? { cache: new CacheHint({ type: "ephemeral" }) }
+    : {}
+
 const providerMetadata = (value: unknown): ProviderMetadata | undefined => {
   if (!isRecord(value)) return undefined
   const result = Object.fromEntries(
@@ -47,10 +55,11 @@ const providerMetadata = (value: unknown): ProviderMetadata | undefined => {
 const partProviderMetadata = (part: Record<string, unknown>) =>
   providerMetadata(part.providerMetadata) ?? providerMetadata(part.providerOptions)
 
-const textPart = (part: Record<string, unknown>) => ({
+const textPart = (part: Record<string, unknown>, carry: boolean) => ({
   type: "text" as const,
   text: typeof part.text === "string" ? part.text : "",
   providerMetadata: partProviderMetadata(part),
+  ...cache(carry, part.providerOptions),
 })
 
 const mediaPart = (part: Record<string, unknown>) => {
@@ -64,7 +73,7 @@ const mediaPart = (part: Record<string, unknown>) => {
   }
 }
 
-const toolResult = (part: Record<string, unknown>) => {
+const toolResult = (part: Record<string, unknown>, carry: boolean) => {
   const output = isRecord(part.output) ? part.output : { type: "json", value: part.output }
   const type = output.type === "text" ? "text" : output.type === "error-text" ? "error" : "json"
   return ToolResultPart.make({
@@ -74,12 +83,13 @@ const toolResult = (part: Record<string, unknown>) => {
     resultType: type,
     providerExecuted: typeof part.providerExecuted === "boolean" ? part.providerExecuted : undefined,
     providerMetadata: partProviderMetadata(part),
+    ...cache(carry, part.providerOptions),
   })
 }
 
-const contentPart = (part: unknown) => {
+const contentPart = (part: unknown, carry: boolean) => {
   if (!isRecord(part)) throw new Error("Native LLM request adapter only supports object content parts")
-  if (part.type === "text") return textPart(part)
+  if (part.type === "text") return textPart(part, carry)
   if (part.type === "file") return mediaPart(part)
   if (part.type === "reasoning")
     return {
@@ -95,21 +105,28 @@ const contentPart = (part: unknown) => {
       providerExecuted: typeof part.providerExecuted === "boolean" ? part.providerExecuted : undefined,
       providerMetadata: partProviderMetadata(part),
     })
-  if (part.type === "tool-result") return toolResult(part)
+  if (part.type === "tool-result") return toolResult(part, carry)
   throw new Error(`Native LLM request adapter does not support ${String(part.type)} content parts`)
 }
 
-const content = (value: ModelMessage["content"]) =>
-  typeof value === "string" ? [{ type: "text" as const, text: value }] : value.map(contentPart)
+// A string-content message carries its breakpoint on the message, not on a part.
+const content = (message: ModelMessage, carry: boolean) =>
+  typeof message.content === "string"
+    ? [{ type: "text" as const, text: message.content, ...cache(carry, message.providerOptions) }]
+    : message.content.map((part) => contentPart(part, carry))
 
-const messages = (input: readonly ModelMessage[]) => {
-  const system = input.flatMap((message) => (message.role === "system" ? [SystemPart.make(message.content)] : []))
+const messages = (input: readonly ModelMessage[], carry: boolean) => {
+  const system = input.flatMap((message) =>
+    message.role === "system"
+      ? [{ ...SystemPart.make(message.content), ...cache(carry, message.providerOptions) }]
+      : [],
+  )
   const messages = input.flatMap((message) => {
     if (message.role === "system") return []
     return [
       Message.make({
         role: message.role,
-        content: content(message.content),
+        content: content(message, carry),
         native: isRecord(message.providerOptions) ? { providerOptions: message.providerOptions } : undefined,
       }),
     ]
@@ -123,14 +140,22 @@ const schema = (value: unknown): JsonSchema => {
   return value
 }
 
-const tools = (input: Record<string, ToolInput> | undefined): ToolDefinition[] =>
-  Object.entries(input ?? {}).map(([name, item]) =>
+// `cached`: the transform chose breakpoints for this request, so the tool list ends a cached prefix too.
+const tools = (input: Record<string, ToolInput> | undefined, cached: boolean): ToolDefinition[] => {
+  const entries = Object.entries(input ?? {})
+  return entries.map(([name, item], index) =>
     ToolDefinition.make({
       name,
       description: item.description ?? "",
       inputSchema: schema(item.inputSchema),
+      ...(cached && index === entries.length - 1 ? { cache: new CacheHint({ type: "ephemeral" }) } : {}),
     }),
   )
+}
+
+const hasCache = (converted: ReturnType<typeof messages>) =>
+  converted.system.some((part) => part.cache !== undefined) ||
+  converted.messages.some((message) => message.content.some((part) => "cache" in part && part.cache !== undefined))
 
 const generation = (input: RequestInput) => {
   const result = {
@@ -179,14 +204,14 @@ export const model = (input: Provider.Model | RequestInput, headers?: Record<str
 }
 
 export const request = (input: RequestInput) => {
-  const converted = messages(input.messages)
+  const converted = messages(input.messages, input.model.providerID === "redrob")
   // This is the only native adapter boundary that should construct canonical
   // @redrob-code/llm request objects from redrob's session/AI SDK-shaped data.
   return LLM.request({
     model: model(input, input.headers),
     system: [...(input.system ?? []).map(SystemPart.make), ...converted.system],
     messages: converted.messages,
-    tools: tools(input.tools),
+    tools: tools(input.tools, hasCache(converted)),
     toolChoice: input.toolChoice,
     generation: generation(input),
     providerOptions: input.providerOptions,

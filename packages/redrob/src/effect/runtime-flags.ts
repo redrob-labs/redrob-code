@@ -43,7 +43,10 @@ export class Service extends ConfigService.Service<Service>()("@redrob/RuntimeFl
   enableExperimentalModels: bool("REDROB_ENABLE_EXPERIMENTAL_MODELS"),
   enableQuestionTool: bool("REDROB_ENABLE_QUESTION_TOOL"),
   experimentalReferences: enabledByExperimental("REDROB_EXPERIMENTAL_REFERENCES"),
-  experimentalBackgroundSubagents: enabledByExperimental("REDROB_EXPERIMENTAL_BACKGROUND_SUBAGENTS"),
+  // On by default since upstream opencode #63382; set it to false to make subagents run in the foreground again.
+  experimentalBackgroundSubagents: Config.boolean("REDROB_EXPERIMENTAL_BACKGROUND_SUBAGENTS").pipe(
+    Config.withDefault(true),
+  ),
   experimentalLspTy: bool("REDROB_EXPERIMENTAL_LSP_TY"),
   experimentalLspTool: enabledByExperimental("REDROB_EXPERIMENTAL_LSP_TOOL"),
   experimentalOxfmt: enabledByExperimental("REDROB_EXPERIMENTAL_OXFMT"),

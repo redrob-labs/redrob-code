@@ -214,6 +214,7 @@ describe("ReadTool", () => {
           sessionID,
           action: "external_directory",
           resources: [path.join(path.dirname(external), "*").replaceAll("\\", "/")],
+          metadata: { intent: "read" },
         },
         { sessionID, action: "read", resources: [external.replaceAll("\\", "/")], save: ["*"] },
       ])

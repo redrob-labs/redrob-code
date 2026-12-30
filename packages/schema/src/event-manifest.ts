@@ -27,6 +27,7 @@ import { SessionAttachment } from "./session-attachment"
 import { SessionCompactionEvent } from "./session-compaction-event"
 import { SessionEvent } from "./session-event"
 import { SessionStatusEvent } from "./session-status-event"
+import { SessionGoal } from "./session-goal"
 import { SessionTodo } from "./session-todo"
 import { SessionV1 } from "./session-v1"
 import { TuiEvent } from "./tui-event"
@@ -58,6 +59,7 @@ const featureDefinitions = Event.inventory(
   ...BrowserRequest.Event.Definitions,
   ...SessionAttachment.Event.Definitions,
   ...Routine.Event.Definitions,
+  ...SessionGoal.Event.Definitions,
 )
 
 export const ServerDefinitions = Event.inventory(

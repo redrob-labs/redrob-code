@@ -9,7 +9,7 @@ name: CDN version marker
 # move; the installer they then run downloads from GitHub.
 #
 # The bucket name and the keys are the organisation's CDN variables, the same ones
-# redrob-shape and redrob-browser-agent publish with.
+# redrob-browser-agent publishes with.
 
 on:
   release:

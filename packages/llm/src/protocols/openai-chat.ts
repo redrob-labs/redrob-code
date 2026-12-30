@@ -7,6 +7,7 @@ import { Protocol } from "../route/protocol"
 import {
   LLMEvent,
   Usage,
+  type CacheHint,
   type FinishReason,
   type JsonSchema,
   type LLMRequest,
@@ -18,6 +19,7 @@ import {
   type ToolContent,
 } from "../schema"
 import { isRecord, JsonObject, optionalArray, optionalNull, ProviderShared } from "./shared"
+import * as Cache from "./utils/cache"
 import { OpenAIOptions } from "./utils/openai-options"
 import { Lifecycle } from "./utils/lifecycle"
 import { ToolSchemaProjection } from "./utils/tool-schema"
@@ -27,6 +29,12 @@ const ADAPTER = "openai-chat"
 const IMAGE_MIMES = new Set<string>(ProviderShared.IMAGE_MIMES)
 export const DEFAULT_BASE_URL = "https://api.openai.com/v1"
 export const PATH = "/chat/completions"
+// Redrob's Console accepts Anthropic-style `cache_control` on messages and tools and maps each to a
+// Bedrock cachePoint (console openai.controller.ts, bedrock.provider.ts). Plain OpenAI-compatible
+// endpoints do not, so the markers are lowered for this provider only.
+const CACHE_MARKER_PROVIDER = "redrob"
+// Bedrock refuses a request with more than 4 cache points, and the Console does not cap them.
+const CACHE_BREAKPOINT_CAP = 4
 
 // =============================================================================
 // Request Body Schema
@@ -40,9 +48,13 @@ const OpenAIChatFunction = Schema.Struct({
   parameters: JsonObject,
 })
 
+const OpenAIChatCacheControl = Schema.Struct({ type: Schema.Literal("ephemeral") })
+const cacheControlField = Schema.optional(OpenAIChatCacheControl)
+
 const OpenAIChatTool = Schema.Struct({
   type: Schema.tag("function"),
   function: OpenAIChatFunction,
+  cache_control: cacheControlField,
 })
 type OpenAIChatTool = Schema.Schema.Type<typeof OpenAIChatTool>
 
@@ -65,18 +77,25 @@ const OpenAIChatUserContent = Schema.Union([
 ])
 
 const OpenAIChatMessage = Schema.Union([
-  Schema.Struct({ role: Schema.Literal("system"), content: Schema.String }),
+  Schema.Struct({ role: Schema.Literal("system"), content: Schema.String, cache_control: cacheControlField }),
   Schema.Struct({
     role: Schema.Literal("user"),
     content: Schema.Union([Schema.String, Schema.Array(OpenAIChatUserContent)]),
+    cache_control: cacheControlField,
   }),
   Schema.Struct({
     role: Schema.Literal("assistant"),
     content: Schema.NullOr(Schema.String),
     tool_calls: optionalArray(OpenAIChatAssistantToolCall),
     reasoning_content: Schema.optional(Schema.String),
+    cache_control: cacheControlField,
   }),
-  Schema.Struct({ role: Schema.Literal("tool"), tool_call_id: Schema.String, content: Schema.String }),
+  Schema.Struct({
+    role: Schema.Literal("tool"),
+    tool_call_id: Schema.String,
+    content: Schema.String,
+    cache_control: cacheControlField,
+  }),
 ]).pipe(Schema.toTaggedUnion("role"))
 type OpenAIChatMessage = Schema.Schema.Type<typeof OpenAIChatMessage>
 
@@ -118,9 +137,12 @@ const OpenAIChatUsage = Schema.Struct({
   prompt_tokens: Schema.optional(Schema.Number),
   completion_tokens: Schema.optional(Schema.Number),
   total_tokens: Schema.optional(Schema.Number),
+  // Not an OpenAI field: Redrob's Console reports cache writes here, Anthropic-style clients top-level.
+  cache_creation_tokens: Schema.optional(Schema.Number),
   prompt_tokens_details: optionalNull(
     Schema.Struct({
       cached_tokens: Schema.optional(Schema.Number),
+      cache_creation_tokens: Schema.optional(Schema.Number),
     }),
   ),
   completion_tokens_details: optionalNull(
@@ -194,13 +216,32 @@ const invalid = ProviderShared.invalidRequest
 // Lowering is the only place that knows how common LLM messages map onto the
 // OpenAI Chat wire format. Keep provider quirks here instead of leaking native
 // fields into `LLMRequest`.
-const lowerTool = (tool: ToolDefinition, inputSchema: JsonSchema): OpenAIChatTool => ({
+// The breakpoint budget of a request that lowers cache markers; `undefined` lowers none.
+type CacheMarks = Cache.Breakpoints | undefined
+
+const cacheControl = (marks: CacheMarks, cache: CacheHint | undefined) => {
+  if (marks === undefined || cache === undefined) return {}
+  if (marks.remaining <= 0) {
+    marks.dropped += 1
+    return {}
+  }
+  marks.remaining -= 1
+  return { cache_control: { type: "ephemeral" as const } }
+}
+
+const messageCache = (message: OpenAIChatRequestMessage) => {
+  for (const part of message.content) if ("cache" in part && part.cache !== undefined) return part.cache
+  return undefined
+}
+
+const lowerTool = (marks: CacheMarks, tool: ToolDefinition, inputSchema: JsonSchema): OpenAIChatTool => ({
   type: "function",
   function: {
     name: tool.name,
     description: tool.description,
     parameters: ToolSchemaProjection.openAI(inputSchema),
   },
+  ...cacheControl(marks, tool.cache),
 })
 
 const lowerToolChoice = (toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
@@ -308,10 +349,26 @@ const lowerMessage = Effect.fn("OpenAIChat.lowerMessage")(function* (message: Op
   return (yield* lowerToolMessages(message)).messages
 })
 
-const lowerMessages = Effect.fn("OpenAIChat.lowerMessages")(function* (request: LLMRequest) {
+const lowerMessages = Effect.fn("OpenAIChat.lowerMessages")(function* (request: LLMRequest, marks: CacheMarks) {
+  // The system parts are joined into one turn, so a hint on any of them marks that turn.
   const system: OpenAIChatMessage[] =
-    request.system.length === 0 ? [] : [{ role: "system", content: ProviderShared.joinText(request.system) }]
+    request.system.length === 0
+      ? []
+      : [
+          {
+            role: "system",
+            content: ProviderShared.joinText(request.system),
+            ...cacheControl(marks, request.system.find((part) => part.cache !== undefined)?.cache),
+          },
+        ]
   const messages = [...system]
+  // A hinted message ends the cached prefix at the last wire message it lowered to.
+  const markLast = (message: OpenAIChatRequestMessage) => {
+    if (marks === undefined) return
+    const marker = cacheControl(marks, messageCache(message))
+    const last = messages.at(-1)
+    if (marker.cache_control && last) messages[messages.length - 1] = { ...last, ...marker }
+  }
   const pendingImages: Array<Schema.Schema.Type<typeof OpenAIChatUserContent>> = []
   const flushImages = () => {
     if (pendingImages.length === 0) return
@@ -322,27 +379,32 @@ const lowerMessages = Effect.fn("OpenAIChat.lowerMessages")(function* (request: 
       const part = yield* ProviderShared.wrappedSystemUpdate("OpenAI Chat", message)
       if (pendingImages.length > 0) {
         messages.push({ role: "user", content: [...pendingImages.splice(0), { type: "text", text: part.text }] })
+        markLast(message)
         continue
       }
+      // Spread keeps a cache marker the merged turn already had.
       const previous = messages.at(-1)
       if (previous?.role === "user" && typeof previous.content === "string")
-        messages[messages.length - 1] = { role: "user", content: `${previous.content}\n${part.text}` }
+        messages[messages.length - 1] = { ...previous, content: `${previous.content}\n${part.text}` }
       else if (previous?.role === "user" && Array.isArray(previous.content))
         messages[messages.length - 1] = {
-          role: "user",
+          ...previous,
           content: [...previous.content, { type: "text", text: part.text }],
         }
       else messages.push({ role: "user", content: part.text })
+      markLast(message)
       continue
     }
     if (message.role === "tool") {
       const lowered = yield* lowerToolMessages(message)
       messages.push(...lowered.messages)
       pendingImages.push(...lowered.images)
+      markLast(message)
       continue
     }
     flushImages()
     messages.push(...(yield* lowerMessage(message)))
+    markLast(message)
   }
   flushImages()
   return messages
@@ -364,15 +426,19 @@ const fromRequest = Effect.fn("OpenAIChat.fromRequest")(function* (request: LLMR
   // validation, and HTTP execution are composed by `Route.make`.
   const generation = request.generation
   const toolSchemaCompatibility = request.model.compatibility?.toolSchema
+  // Tools first: the cap counts tools, then system, then messages, as the Anthropic lowering does.
+  const marks =
+    request.model.provider === CACHE_MARKER_PROVIDER ? Cache.newBreakpoints(CACHE_BREAKPOINT_CAP) : undefined
+  const tools =
+    request.tools.length === 0
+      ? undefined
+      : request.tools.map((tool) =>
+          lowerTool(marks, tool, ToolSchemaProjection.modelCompatibility(tool.inputSchema, toolSchemaCompatibility)),
+        )
   return {
     model: request.model.id,
-    messages: yield* lowerMessages(request),
-    tools:
-      request.tools.length === 0
-        ? undefined
-        : request.tools.map((tool) =>
-            lowerTool(tool, ToolSchemaProjection.modelCompatibility(tool.inputSchema, toolSchemaCompatibility)),
-          ),
+    messages: yield* lowerMessages(request, marks),
+    tools,
     tool_choice: request.toolChoice ? yield* lowerToolChoice(request.toolChoice) : undefined,
     stream: true as const,
     stream_options: { include_usage: true },
@@ -412,13 +478,16 @@ const mapUsage = (
 ): Usage | undefined => {
   if (!usage) return undefined
   const cached = usage.prompt_tokens_details?.cached_tokens
+  // Cache writes are part of `prompt_tokens` too (Console openai.controller.ts usage()).
+  const written = usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_tokens
   const reasoning = usage.completion_tokens_details?.reasoning_tokens
-  const nonCached = ProviderShared.subtractTokens(usage.prompt_tokens, cached)
+  const nonCached = ProviderShared.subtractTokens(usage.prompt_tokens, ProviderShared.sumTokens(cached, written))
   return new Usage({
     inputTokens: usage.prompt_tokens,
     outputTokens: usage.completion_tokens,
     nonCachedInputTokens: nonCached,
     cacheReadInputTokens: cached,
+    cacheWriteInputTokens: written,
     reasoningTokens: reasoning,
     totalTokens: ProviderShared.totalTokens(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
     /*

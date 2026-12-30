@@ -9,6 +9,7 @@ import { GlobTool } from "./glob"
 import { GrepTool } from "./grep"
 import { QuestionTool } from "./question"
 import { ReadTool } from "./read"
+import { RunSkillScriptTool } from "./run-skill-script"
 import { ShareFileTool } from "./share-file"
 import { SkillTool } from "./skill"
 import { TodoWriteTool } from "./todowrite"
@@ -40,6 +41,7 @@ export const node = makeLocationNode({
     GrepTool.node,
     QuestionTool.node,
     ReadTool.node,
+    RunSkillScriptTool.node,
     ShareFileTool.node,
     SkillTool.node,
     TodoWriteTool.node,

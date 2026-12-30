@@ -701,6 +701,10 @@ export const RunCommand = effectCmd({
         async function loop(client: RedrobClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
           const toggles = new Map<string, boolean>()
           const sessions = new Set([sessionID])
+          // Background subagents and timed-out shell commands report back into this session later, so an idle
+          // session with work still out is not finished (upstream opencode #60699).
+          const pending = new Set<string>()
+          const reports: string[] = []
           let error: string | undefined
 
           for await (const event of events.stream) {
@@ -724,6 +728,20 @@ export const RunCommand = effectCmd({
             if (event.type === "message.part.updated") {
               const part = event.properties.part
               if (part.sessionID !== sessionID) continue
+
+              if (
+                part.type === "tool" &&
+                part.state.status === "completed" &&
+                part.state.metadata?.background === true &&
+                typeof part.state.metadata.jobId === "string"
+              ) {
+                const id = part.state.metadata.jobId
+                if (!reports.some((text) => text.includes(` id="${id}" state=`))) pending.add(id)
+              }
+              if (part.type === "text" && part.synthetic) {
+                reports.push(part.text)
+                for (const id of pending) if (part.text.includes(` id="${id}" state=`)) pending.delete(id)
+              }
 
               if (part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")) {
                 if (emit("tool_use", { part })) continue
@@ -799,7 +817,10 @@ export const RunCommand = effectCmd({
               event.properties.sessionID === sessionID &&
               event.properties.status.type === "idle"
             ) {
-              break
+              if (pending.size === 0) break
+              if (args.format !== "json")
+                UI.println(UI.Style.TEXT_DIM + `waiting for ${pending.size} background job(s)`)
+              emit("background_wait", { jobs: [...pending] })
             }
 
             if (event.type === "permission.asked") {

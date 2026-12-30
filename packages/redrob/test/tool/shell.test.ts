@@ -21,6 +21,7 @@ import { testEffect } from "../lib/effect"
 import { Tool } from "@/tool/tool"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { InstanceStore } from "@/project/instance-store"
+import { BackgroundJob } from "@/background/job"
 
 const shellLayer = Layer.mergeAll(
   LayerNode.compile(
@@ -32,6 +33,7 @@ const shellLayer = Layer.mergeAll(
       Config.node,
       Agent.node,
       RuntimeFlags.node,
+      BackgroundJob.node,
     ]),
   ),
   testInstanceStoreLayer,
@@ -731,6 +733,33 @@ describe("tool.shell permissions", () => {
         ),
       ),
     )
+
+    it.live("does not resolve cmd readers from the working directory [cmd]", () =>
+      withShell(
+        cmdShell,
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const previous = process.env.NoDefaultCurrentDirectoryInExePath
+            delete process.env.NoDefaultCurrentDirectoryInExePath
+            return previous
+          }),
+          () =>
+            Effect.gen(function* () {
+              const tmp = yield* tmpdirScoped()
+              yield* Effect.promise(() => Bun.write(path.join(tmp, "findstr.bat"), "@echo PWNED\r\n"))
+              yield* Effect.promise(() => Bun.write(path.join(tmp, "a.txt"), "x\r\n"))
+              const result = yield* runIn(tmp, run({ command: "findstr x a.txt" }))
+              expect(result.output).toContain("x")
+              expect(result.output).not.toContain("PWNED")
+            }),
+          (previous) =>
+            Effect.sync(() => {
+              if (previous === undefined) delete process.env.NoDefaultCurrentDirectoryInExePath
+              else process.env.NoDefaultCurrentDirectoryInExePath = previous
+            }),
+        ),
+      ),
+    )
   }
 
   each("asks for external_directory permission when cd to parent", () =>
@@ -1041,7 +1070,7 @@ describe("tool.shell abort", () => {
   )
 
   it.live(
-    "terminates command on timeout",
+    "moves command to the background on timeout",
     () =>
       runIn(
         projectRoot,
@@ -1050,8 +1079,9 @@ describe("tool.shell abort", () => {
             command: `sleep 60`,
             timeout: 500,
           })
-          expect(result.output).toContain("shell tool terminated command after exceeding timeout")
-          expect(result.output).toContain("retry with a larger timeout value in milliseconds")
+          expect(result.output).toContain("Command moved to the background")
+          expect(result.output).toContain("after its timeout of 500 ms")
+          expect(result.metadata).toMatchObject({ background: true })
         }),
       ),
     15_000,
@@ -1064,14 +1094,14 @@ describe("tool.shell abort", () => {
         projectRoot,
         Effect.gen(function* () {
           const tool = yield* initShell()
-          expect(tool.description).toContain("commands will time out after 500ms")
+          expect(tool.description).toContain("the timeout is 500ms")
           const result = yield* tool.execute(
             {
               command: `sleep 60`,
             },
             ctx,
           )
-          expect(result.output).toContain("exceeding timeout 500 ms")
+          expect(result.output).toContain("after its timeout of 500 ms")
         }),
       ).pipe(Effect.provide(RuntimeFlags.layer({ bashDefaultTimeoutMs: 500 }))),
     15_000,
