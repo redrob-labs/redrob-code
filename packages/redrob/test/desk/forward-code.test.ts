@@ -105,6 +105,7 @@ describe("desk code work routes", () => {
       "skills.push",
       "routine",
       "snapshot",
+      "session-folder-grant",
     ])
   })
 
