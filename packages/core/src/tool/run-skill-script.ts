@@ -281,7 +281,7 @@ const layer = Layer.effectDiscard(
                   source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
                 })
                 .pipe(
-                  Effect.tapError(() => Effect.sync(() => state.runs--)),
+                  Effect.onError(() => Effect.sync(() => state.runs--)),
                   Effect.mapError(() => failure(`Permission to run ${resource} was not given.`)),
                 )
 
