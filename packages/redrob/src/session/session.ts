@@ -220,6 +220,8 @@ const Model = Schema.Struct({
 })
 
 export const Metadata = Schema.Record(Schema.String, Schema.Any)
+/** `metadata.redrob` fields a hand-off session sets at create and `setMetadata` never changes. */
+export const IMMUTABLE_RUN_FIELDS: readonly string[] = ["effort", "runId", "skill"]
 
 export const Info = Schema.Struct({
   id: SessionID,
@@ -871,6 +873,15 @@ const layer: Layer.Layer<
     })
 
     const setMetadata = Effect.fn("Session.setMetadata")(function* (input: typeof SetMetadataInput.Type) {
+      // The hand-off run fields are written only at create (SPEC-P1-P5 v4, section 6.7): never added,
+      // changed or removed later.
+      const before = (yield* get(input.sessionID).pipe(Effect.orDie)).metadata?.redrob as
+        | Record<string, unknown>
+        | undefined
+      const after = input.metadata.redrob as Record<string, unknown> | undefined
+      for (const key of IMMUTABLE_RUN_FIELDS)
+        if (after?.[key] !== before?.[key])
+          return yield* Effect.die(new Error(`Session metadata field redrob.${key} cannot change`))
       yield* patch(input.sessionID, { metadata: input.metadata, time: { updated: Date.now() } }).pipe(Effect.orDie)
     })
 
