@@ -733,6 +733,33 @@ describe("tool.shell permissions", () => {
         ),
       ),
     )
+
+    it.live("does not resolve cmd readers from the working directory [cmd]", () =>
+      withShell(
+        cmdShell,
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const previous = process.env.NoDefaultCurrentDirectoryInExePath
+            delete process.env.NoDefaultCurrentDirectoryInExePath
+            return previous
+          }),
+          () =>
+            Effect.gen(function* () {
+              const tmp = yield* tmpdirScoped()
+              yield* Effect.promise(() => Bun.write(path.join(tmp, "findstr.bat"), "@echo PWNED\r\n"))
+              yield* Effect.promise(() => Bun.write(path.join(tmp, "a.txt"), "x\r\n"))
+              const result = yield* runIn(tmp, run({ command: "findstr x a.txt" }))
+              expect(result.output).toContain("x")
+              expect(result.output).not.toContain("PWNED")
+            }),
+          (previous) =>
+            Effect.sync(() => {
+              if (previous === undefined) delete process.env.NoDefaultCurrentDirectoryInExePath
+              else process.env.NoDefaultCurrentDirectoryInExePath = previous
+            }),
+        ),
+      ),
+    )
   }
 
   each("asks for external_directory permission when cd to parent", () =>

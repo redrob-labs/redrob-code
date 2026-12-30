@@ -315,10 +315,11 @@ describe("RunSkillScriptTool", () => {
     )
     return withTool(skill, folder("project"), (registry) =>
       Effect.gen(function* () {
-        for (const script of ["install/fonts.py", "INSTALL/fonts.py", "tools/fonts.py"])
-          yield* run(registry, { skill: "docs", script })
-        expect(decisions).toEqual(["ask", "ask", "ask"])
-        expect(spawned).toHaveLength(3)
+        const scripts = ["install/fonts.py", "tools/fonts.py"]
+        if (process.platform === "win32" || process.platform === "darwin") scripts.splice(1, 0, "INSTALL/fonts.py")
+        for (const script of scripts) yield* run(registry, { skill: "docs", script })
+        expect(decisions).toEqual(scripts.map(() => "ask"))
+        expect(spawned).toHaveLength(scripts.length)
       }),
     )
   })
@@ -333,6 +334,24 @@ describe("RunSkillScriptTool", () => {
         expect(decisions.slice(0, RunSkillScriptTool.RUN_CAP).every((effect) => effect === "allow")).toBe(true)
         expect(decisions.at(-1)).toBe("ask")
         expect(decisions).toHaveLength(41)
+      }),
+    )
+  })
+
+  it.live("refused runs do not consume cap slots", () => {
+    const skill = skillFolder()
+    granted()
+    MobileProfile.skillState(sessionID).runs = RunSkillScriptTool.RUN_CAP - 1
+    configured = "deny"
+    return withTool(skill, folder("project"), (registry) =>
+      Effect.gen(function* () {
+        expect((yield* run(registry, { skill: "docs", script: "build.py" })).type).toBe("error")
+        expect(MobileProfile.skillState(sessionID).runs).toBe(RunSkillScriptTool.RUN_CAP - 1)
+        configured = "ask"
+        yield* run(registry, { skill: "docs", script: "build.py" })
+        yield* run(registry, { skill: "docs", script: "build.py" })
+        expect(decisions).toEqual(["deny", "allow", "ask"])
+        expect(spawned).toHaveLength(2)
       }),
     )
   })
@@ -449,9 +468,13 @@ describe("RunSkillScriptTool real python", () => {
 
 describe("RunSkillScriptTool.python", () => {
   const found = (names: string[]) => (cmd: string) => (names.includes(cmd) ? `C:\\Python\\${cmd}.exe` : null)
-  it.live("memoizes the production interpreter", () =>
+  it.live("rechecks interpreter resolution after a missing fallback", () =>
     Effect.sync(() => {
-      expect(RunSkillScriptTool.python()).toBe(RunSkillScriptTool.python())
+      let installed = false
+      const find = (cmd: string) => (installed && cmd === "python" ? "C:\\Python\\python.exe" : null)
+      expect(RunSkillScriptTool.python("win32", find)).toEqual({ command: "python", args: [] })
+      installed = true
+      expect(RunSkillScriptTool.python("win32", find)).toEqual({ command: "C:\\Python\\python.exe", args: [] })
     }),
   )
   it.live("prefers the py launcher, then python, and skips cmd shims", () =>

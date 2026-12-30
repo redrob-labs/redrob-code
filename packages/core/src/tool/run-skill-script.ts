@@ -90,7 +90,7 @@ function launcherList(py: string): string {
   return spawnSync(py, ["-0p"], { encoding: "utf8", windowsHide: true, timeout: 5_000 }).stdout ?? ""
 }
 
-/** Cached interpreter for real tool runs; installed Python does not change during a daemon run. */
+/** Cached interpreter found for real tool runs; a missing interpreter is probed again after installation. */
 let chosenInterpreter: { command: string; args: string[] } | undefined
 
 /**
@@ -104,12 +104,6 @@ export function python(
   find: (cmd: string) => string | null = which,
   installed: (py: string) => string = launcherList,
 ) {
-  const memoize = arguments.length === 0
-  if (memoize && chosenInterpreter) return chosenInterpreter
-  const choose = (interpreter: { command: string; args: string[] }) => {
-    if (memoize) chosenInterpreter = interpreter
-    return interpreter
-  }
   const candidates: Array<[string, string[]]> =
     platform === "win32"
       ? [
@@ -124,9 +118,9 @@ export function python(
   for (const [command, args] of candidates) {
     const found = find(command)
     if (found && (platform !== "win32" || found.toLowerCase().endsWith(".exe")))
-      return choose({ command: found, args: command === "py" && /-(V:)?3\.12\b/.test(installed(found)) ? ["-3.12"] : args })
+      return { command: found, args: command === "py" && /-(V:)?3\.12\b/.test(installed(found)) ? ["-3.12"] : args }
   }
-  return choose({ command: platform === "win32" ? "python" : "python3", args: [] })
+  return { command: platform === "win32" ? "python" : "python3", args: [] }
 }
 
 function real(value: string): string | undefined {
@@ -286,9 +280,14 @@ const layer = Layer.effectDiscard(
                   agent: context.agent,
                   source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
                 })
-                .pipe(Effect.mapError(() => failure(`Permission to run ${resource} was not given.`)))
+                .pipe(
+                  Effect.tapError(() => Effect.sync(() => state.runs--)),
+                  Effect.mapError(() => failure(`Permission to run ${resource} was not given.`)),
+                )
 
-              const interpreter = python()
+              const resolvedInterpreter = chosenInterpreter ?? python()
+              if (path.isAbsolute(resolvedInterpreter.command)) chosenInterpreter = resolvedInterpreter
+              const interpreter = resolvedInterpreter
               const command = ChildProcess.make(
                 interpreter.command,
                 [...interpreter.args, "-B", script.file, ...args],
