@@ -17,8 +17,17 @@ export * as MobileProfile from "./mobile"
  * `Symbol.for` key, so the forwarder (same process inside `redrob serve --register`) and this
  * module agree even when the bundler loads two copies. Marks are not persisted: after a restart a
  * session becomes mobile again when the phone prompts it.
+ *
+ * A session folder grant ("allow this folder for this run", an `always` reply on an `external_directory`
+ * request that carries `save`, permission.ts) is kept here too, never in the saved approvals: one
+ * existing, canonical folder per session that is not a drive root, UNC or device path, home or an
+ * ancestor of home. In `edits` it lets reads and edits inside that folder run; commands still ask. It
+ * ends with the daemon or when the session is deleted (`clearGrant`, desk/forward.ts).
  */
 
+import os from "os"
+import path from "path"
+import { realpathSync, statSync } from "fs"
 import { isReadOnlyCommand, isSandboxDestructive } from "./readonly"
 
 const KEY = Symbol.for("redrob.mobile.permission-profile")
@@ -52,11 +61,24 @@ export function disposable(): boolean {
 /** Rules that ask in every mode, even `all`. */
 export const KEEP_ASKING: readonly string[] = ["doom_loop"]
 
+/** A session's folder grant: the canonical root, its volume and its identity when granted. */
+type Grant = {
+  readonly sessionId: string
+  readonly canonicalRoot: string
+  readonly volume: string
+  readonly dev: number
+  readonly ino: number
+}
+
 type Registry = {
   readonly sessions: Set<string>
   readonly modes: Map<string, ApprovalMode>
   readonly dangerousActions: Set<string>
+  readonly grants: Map<string, Grant>
 }
+
+/** What a folder grant covers in `edits`: reads and edits inside the folder, never `bash`. */
+const GRANT_ACTIONS: readonly string[] = ["external_directory", "read", "edit", "write"]
 
 /** Agent tools that are dangerous when the phone is driving, whatever their annotations. */
 export const AGENT_DANGEROUS_ACTIONS: readonly string[] = ["bash", "edit", "external_directory"]
@@ -68,11 +90,12 @@ function registry(): Registry {
   const holder = globalThis as unknown as Record<symbol, Registry | undefined>
   let value = holder[KEY]
   if (!value) {
-    value = { sessions: new Set(), modes: new Map(), dangerousActions: new Set() }
+    value = { sessions: new Set(), modes: new Map(), dangerousActions: new Set(), grants: new Map() }
     holder[KEY] = value
   }
-  // A registry made by an older copy of this module has no modes map.
+  // A registry made by an older copy of this module has no modes or grants map.
   if (!value.modes) (value as { modes: Map<string, ApprovalMode> }).modes = new Map()
+  if (!value.grants) (value as { grants: Map<string, Grant> }).grants = new Map()
   return value
 }
 
@@ -87,6 +110,110 @@ export function unmark(sessionID: string): void {
   const value = registry()
   value.sessions.delete(sessionID)
   value.modes.delete(sessionID)
+  value.grants.delete(sessionID)
+}
+
+const pathFor = (platform: NodeJS.Platform) => (platform === "win32" ? path.win32 : path.posix)
+
+/** For comparison: native separators, no trailing separator, lower-case on Windows. */
+function normal(value: string, platform: NodeJS.Platform): string {
+  const lib = pathFor(platform)
+  const normalized = lib.normalize(platform === "win32" ? value.replaceAll("/", "\\") : value)
+  const root = lib.parse(normalized).root
+  const trimmed = normalized.length > root.length ? normalized.replace(/[\\/]+$/, "") : normalized
+  return platform === "win32" ? trimmed.toLowerCase() : trimmed
+}
+
+/** `target` is `root` or below it, compared by path segment on the same volume. */
+export function within(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
+  const lib = pathFor(platform)
+  const r = normal(root, platform)
+  const t = normal(target, platform)
+  if (lib.parse(r).root !== lib.parse(t).root) return false
+  return t === r || t.startsWith(r.endsWith(lib.sep) ? r : r + lib.sep)
+}
+
+/**
+ * A folder a whole-folder grant may cover: absolute (a drive letter on Windows), not a drive root, not a
+ * UNC or device path (`\\server\share`, `\\?\`, `\\.\`), and neither home nor an ancestor of home.
+ */
+export function grantable(directory: string, home = os.homedir(), platform: NodeJS.Platform = process.platform): boolean {
+  const lib = pathFor(platform)
+  if (platform === "win32" ? !/^[A-Za-z]:[\\/]/.test(directory) : !lib.isAbsolute(directory)) return false
+  const value = normal(directory, platform)
+  if (value === normal(lib.parse(value).root, platform)) return false
+  return !within(value, home, platform)
+}
+
+function real(value: string): string | undefined {
+  try {
+    return realpathSync.native(value)
+  } catch {
+    return undefined
+  }
+}
+
+/** The path as the filesystem resolves it now: the nearest existing ancestor made canonical, plus the rest. */
+function canonicalNow(value: string): string | undefined {
+  let anchor = path.resolve(value)
+  const rest: string[] = []
+  for (;;) {
+    const canonical = real(anchor)
+    if (canonical !== undefined) return path.join(canonical, ...rest)
+    const parent = path.dirname(anchor)
+    if (parent === anchor) return undefined
+    rest.unshift(path.basename(anchor))
+    anchor = parent
+  }
+}
+
+/**
+ * Grant a session one existing folder for the rest of its run (replacing an earlier grant). Refused
+ * (false) when the folder is missing, is not a folder, or is not `grantable` once made canonical.
+ */
+export function grant(sessionID: string, directory: string): boolean {
+  const canonicalRoot = real(directory)
+  if (canonicalRoot === undefined || !grantable(canonicalRoot)) return false
+  const info = statSync(canonicalRoot, { throwIfNoEntry: false })
+  if (!info?.isDirectory()) return false
+  const volume = path.parse(canonicalRoot).root.toLowerCase()
+  registry().grants.set(sessionID, { sessionId: sessionID, canonicalRoot, volume, dev: info.dev, ino: info.ino })
+  return true
+}
+
+/** The session's granted folder (canonical), while it still is the same folder at the same place. */
+export function grantRoot(sessionID: string): string | undefined {
+  const grants = registry().grants
+  const value = grants.get(sessionID)
+  if (!value) return undefined
+  const now = real(value.canonicalRoot)
+  const info = now === undefined ? undefined : statSync(now, { throwIfNoEntry: false })
+  const same =
+    now !== undefined &&
+    normal(now, process.platform) === normal(value.canonicalRoot, process.platform) &&
+    info?.isDirectory() === true &&
+    info.dev === value.dev &&
+    info.ino === value.ino
+  // The folder was replaced or moved (a junction swapped in, say): the grant is gone for good.
+  if (!same) grants.delete(sessionID)
+  return same ? value.canonicalRoot : undefined
+}
+
+/**
+ * Is a canonical path inside the session's granted folder? The path must still resolve to itself (no
+ * link or junction between the folder and it) and stay inside the folder, on the same volume.
+ */
+export function insideGrant(sessionID: string, canonicalPath: string): boolean {
+  if (!path.isAbsolute(canonicalPath)) return false
+  const root = grantRoot(sessionID)
+  if (root === undefined) return false
+  const now = canonicalNow(canonicalPath)
+  if (now === undefined || normal(now, process.platform) !== normal(canonicalPath, process.platform)) return false
+  return within(root, now)
+}
+
+export function clearGrant(sessionID: string): void {
+  registry().grants.delete(sessionID)
 }
 
 export function mode(sessionID: string): ApprovalMode {
@@ -104,12 +231,29 @@ function insideProject(resource: string): boolean {
  * The effect for one resource of a marked session, after the configured `deny` check.
  * `configured` is what the agent's own ruleset says for it (saved approvals are not used here).
  */
-export function decide(sessionID: string, action: string, resource: string, configured: "allow" | "ask" | "deny"): "allow" | "ask" | "deny" {
+export function decide(
+  sessionID: string,
+  action: string,
+  resource: string,
+  configured: "allow" | "ask" | "deny",
+  /** The request's metadata; `intent: "read"` marks an outside-folder check made for a read (tool/read.ts). */
+  metadata?: Readonly<Record<string, unknown>>,
+): "allow" | "ask" | "deny" {
   if (configured === "deny") return "deny"
   if (KEEP_ASKING.includes(action)) return "ask"
   const current = mode(sessionID)
   if (current === "all") return "allow"
   if (current === "edits" && action === "edit" && insideProject(resource)) return "allow"
+  // The session's folder grant: reads and edits inside it run (an outside-folder resource is `<dir>/*`).
+  if (
+    current === "edits" &&
+    GRANT_ACTIONS.includes(action) &&
+    insideGrant(sessionID, action === "external_directory" ? resource.replace(/[\\/]\*$/, "") : resource)
+  )
+    return "allow"
+  // A configured allow for an outside folder (the skill roots, plugin/agent.ts) counts for reads only.
+  if (current === "edits" && action === "external_directory" && configured === "allow" && metadata?.intent === "read")
+    return "allow"
   // A disposable cloud sandbox (REDROB_SANDBOX=1): nothing in it outlives the run and only the
   // reviewed changes leave it, so edits, commands and outside folders run; clear wreckage still asks.
   if (current === "edits" && disposable() && SANDBOX_ACTIONS.includes(action))

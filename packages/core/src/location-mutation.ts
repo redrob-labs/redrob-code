@@ -5,6 +5,7 @@ import path from "path"
 import { Context, Effect, Layer, Schema } from "effect"
 import { FSUtil } from "./fs-util"
 import { Location } from "./location"
+import { MobileProfile } from "./permission/mobile"
 
 export const Kind = Schema.Literals(["file", "directory"])
 export type Kind = typeof Kind.Type
@@ -32,13 +33,18 @@ export interface ExternalDirectoryAuthorization {
   readonly directory: string
   /** `external_directory` permission resource. */
   readonly resource: string
-  readonly save: string
+  /**
+   * What `always` would approve: set only when `directory` is the requested folder itself (not a nearer
+   * existing ancestor) and is grantable as a whole (`MobileProfile.grantable`: no drive root, UNC or
+   * device path, home or ancestor of home).
+   */
+  readonly save?: string
 }
 
 export const externalDirectoryPermission = (input: ExternalDirectoryAuthorization) => ({
   action: input.action,
   resources: [input.resource],
-  save: [input.save],
+  save: input.save === undefined ? undefined : [input.save],
 })
 
 export interface Target {
@@ -72,6 +78,8 @@ interface ResolvedPath {
     | "Socket"
     | "Unknown"
   readonly directory: string
+  /** `directory` is the target's own folder, not a nearer existing ancestor of a missing one. */
+  readonly exact: boolean
 }
 
 const slash = (value: string) => value.replaceAll("\\", "/")
@@ -95,6 +103,7 @@ const layer = Layer.effect(
           canonical: existing,
           type: info.type,
           directory: info.type === "Directory" ? existing : path.dirname(existing),
+          exact: true,
         } satisfies ResolvedPath
       }
 
@@ -109,6 +118,7 @@ const layer = Layer.effect(
           return {
             canonical: path.resolve(canonical, path.relative(anchor, absolute)),
             directory: canonical,
+            exact: anchor === path.dirname(absolute),
           } satisfies ResolvedPath
         }
         const parent = path.dirname(anchor)
@@ -135,6 +145,8 @@ const layer = Layer.effect(
       const externalDirectory =
         input.kind === "directory" && resolved.type === "Directory" ? resolved.canonical : resolved.directory
       const externalResource = slash(path.join(externalDirectory, "*"))
+      // A missing directory target is its own folder, so its existing parent is not what was asked for.
+      const exact = resolved.exact && !(input.kind === "directory" && resolved.type === undefined)
       return {
         canonical: resolved.canonical,
         resource,
@@ -143,7 +155,7 @@ const layer = Layer.effect(
               action: "external_directory",
               directory: externalDirectory,
               resource: externalResource,
-              save: externalResource,
+              save: exact && MobileProfile.grantable(externalDirectory) ? externalResource : undefined,
             }
           : undefined,
       } satisfies Target
