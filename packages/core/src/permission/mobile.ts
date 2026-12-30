@@ -23,7 +23,8 @@ export * as MobileProfile from "./mobile"
  * request that carries `save`, permission.ts) is kept here too, never in the saved approvals: one
  * existing, canonical folder per session that is not a drive root, UNC or device path, home or an
  * ancestor of home. In `edits` it lets reads and edits inside that folder run; commands still ask. It
- * ends with the daemon or when the session is deleted (`clearGrant`, desk/forward.ts).
+ * ends with the daemon or when the session is deleted (`clearGrant`, desk/forward.ts), as do the session's
+ * loaded skills and script run count (`skillState`, tool/skill.ts and tool/run-skill-script.ts).
  */
 
 import os from "os"
@@ -71,11 +72,15 @@ type Grant = {
   readonly ino: number
 }
 
+/** Skills a session loaded with the skill tool (tool/skill.ts) and its run_skill_script runs so far. */
+type SkillState = { readonly loaded: Set<string>; runs: number }
+
 type Registry = {
   readonly sessions: Set<string>
   readonly modes: Map<string, ApprovalMode>
   readonly dangerousActions: Set<string>
   readonly grants: Map<string, Grant>
+  readonly skills: Map<string, SkillState>
 }
 
 /** What a folder grant covers in `edits`: reads and edits inside the folder, never `bash`. */
@@ -94,12 +99,13 @@ function registry(): Registry {
   const holder = globalThis as unknown as Record<symbol, Registry | undefined>
   let value = holder[KEY]
   if (!value) {
-    value = { sessions: new Set(), modes: new Map(), dangerousActions: new Set(), grants: new Map() }
+    value = { sessions: new Set(), modes: new Map(), dangerousActions: new Set(), grants: new Map(), skills: new Map() }
     holder[KEY] = value
   }
-  // A registry made by an older copy of this module has no modes or grants map.
+  // A registry made by an older copy of this module has no modes, grants or skills map.
   if (!value.modes) (value as { modes: Map<string, ApprovalMode> }).modes = new Map()
   if (!value.grants) (value as { grants: Map<string, Grant> }).grants = new Map()
+  if (!value.skills) (value as { skills: Map<string, SkillState> }).skills = new Map()
   return value
 }
 
@@ -216,8 +222,18 @@ export function insideGrant(sessionID: string, canonicalPath: string): boolean {
   return within(root, now)
 }
 
+/** The session's loaded skills and script run count; process state like the grant, for any session. */
+export function skillState(sessionID: string): SkillState {
+  const skills = registry().skills
+  const value = skills.get(sessionID) ?? { loaded: new Set<string>(), runs: 0 }
+  skills.set(sessionID, value)
+  return value
+}
+
+/** The session was deleted: drop its grant, its loaded skills and its script run count. */
 export function clearGrant(sessionID: string): void {
   registry().grants.delete(sessionID)
+  registry().skills.delete(sessionID)
 }
 
 export function mode(sessionID: string): ApprovalMode {

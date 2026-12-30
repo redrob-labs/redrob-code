@@ -53,7 +53,8 @@ function skillFolder() {
 
 afterEach(() => {
   MobileProfile.unmark(sessionID)
-  RunSkillScriptTool.resetRuns()
+  // Also forgets the loaded skills and the run count, as a deleted session does.
+  MobileProfile.clearGrant(sessionID)
   decisions.length = 0
   spawned.length = 0
   configured = "ask"
@@ -151,11 +152,15 @@ const run = (registry: ToolRegistry.Interface, input: Record<string, unknown>) =
     call: { type: "tool-call", id: `call-run-${++calls}`, name: RunSkillScriptTool.name, input },
   })
 
-/** A mobile `edits` session with `root` granted. */
+/** The session loaded the docs skill, as the skill tool records it. */
+const loadDocs = () => MobileProfile.skillState(sessionID).loaded.add("docs")
+
+/** A mobile `edits` session with `root` granted that loaded the docs skill. */
 function granted() {
   const root = folder("run")
   MobileProfile.mark(sessionID, "edits")
   expect(MobileProfile.grant(sessionID, root)).toBe(true)
+  loadDocs()
   return root
 }
 
@@ -186,9 +191,32 @@ describe("RunSkillScriptTool", () => {
         // Without a grant the same run asks.
         configured = "ask"
         MobileProfile.clearGrant(sessionID)
+        loadDocs()
         decisions.length = 0
         yield* run(registry, { skill: "docs", script: "build.py" })
         expect(decisions).toEqual(["ask"])
+      }),
+    )
+  })
+
+  it.live("refuses a skill this session did not load", () => {
+    const skill = skillFolder()
+    granted()
+    // The catalogue has docs; this session never loaded it, and a deleted session forgets its loads.
+    MobileProfile.skillState(sessionID).loaded.clear()
+    const other = SessionV2.ID.make("ses_run_skill_script_other")
+    MobileProfile.skillState(other).loaded.add("docs")
+    return withTool(skill, folder("project"), (registry) =>
+      Effect.gen(function* () {
+        const result = yield* run(registry, { skill: "docs", script: "build.py" })
+        expect(result.type).toBe("error")
+        expect(String(result.value)).toContain("Load it with the skill tool first")
+        loadDocs()
+        MobileProfile.clearGrant(sessionID)
+        expect((yield* run(registry, { skill: "docs", script: "build.py" })).type).toBe("error")
+        expect(decisions).toEqual([])
+        expect(spawned).toEqual([])
+        MobileProfile.clearGrant(other)
       }),
     )
   })
@@ -393,10 +421,20 @@ describe("RunSkillScriptTool.python", () => {
   const found = (names: string[]) => (cmd: string) => (names.includes(cmd) ? `C:\\Python\\${cmd}.exe` : null)
   it.live("prefers the py launcher, then python, and skips cmd shims", () =>
     Effect.sync(() => {
-      expect(RunSkillScriptTool.python("win32", found(["py", "python"]))).toEqual({
+      // 3.13 and 3.11 but no 3.12: the newest 3.x.
+      const without = () => " -V:3.13 *        C:\\Python313\\python.exe\n -V:3.11          C:\\Python311\\python.exe\n"
+      expect(RunSkillScriptTool.python("win32", found(["py", "python"]), without)).toEqual({
         command: "C:\\Python\\py.exe",
         args: ["-3"],
       })
+      // 3.12 listed, by the new and the old launcher format: 3.12 first.
+      for (const list of [" -V:3.13 *  C:\\Python313\\python.exe\n -V:3.12  C:\\Python312\\python.exe\n", " -3.12-64  C:\\Python312\\python.exe\n"])
+        expect(RunSkillScriptTool.python("win32", found(["py", "python"]), () => list)).toEqual({
+          command: "C:\\Python\\py.exe",
+          args: ["-3.12"],
+        })
+      // The launcher cannot say: py -3.
+      expect(RunSkillScriptTool.python("win32", found(["py"]), () => "").args).toEqual(["-3"])
       expect(RunSkillScriptTool.python("win32", found(["python"]))).toEqual({
         command: "C:\\Python\\python.exe",
         args: [],

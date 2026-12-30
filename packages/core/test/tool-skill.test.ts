@@ -5,6 +5,7 @@ import { Effect, Layer } from "effect"
 import { AppNodeBuilder } from "@redrob-code/core/effect/app-node-builder"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
 import { PermissionV2 } from "@redrob-code/core/permission"
+import { MobileProfile } from "@redrob-code/core/permission/mobile"
 import { AbsolutePath } from "@redrob-code/core/schema"
 import { SessionV2 } from "@redrob-code/core/session"
 import { SkillV2 } from "@redrob-code/core/skill"
@@ -112,6 +113,9 @@ describe("SkillTool", () => {
                 call: { type: "tool-call", id: "call-missing-skill", name: "skill", input: { name: "missing" } },
               }),
             ).toEqual({ type: "error", value: "Unable to load skill missing" })
+            // A successful load is recorded for this session (run_skill_script needs it); a failed one is not.
+            expect([...MobileProfile.skillState(sessionID).loaded]).toEqual(["effect"])
+            MobileProfile.clearGrant(sessionID)
             deny = true
             expect(
               yield* executeTool(registry, {
@@ -120,6 +124,7 @@ describe("SkillTool", () => {
                 call: { type: "tool-call", id: "call-denied-skill", name: "skill", input: { name: "effect" } },
               }),
             ).toEqual({ type: "error", value: "Unable to load skill effect" })
+            expect(MobileProfile.skillState(sessionID).loaded.has("effect")).toBe(false)
             deny = false
             const flat = SkillV2.Info.make({
               name: "public",

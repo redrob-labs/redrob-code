@@ -2,6 +2,7 @@ export * as RunSkillScriptTool from "./run-skill-script"
 
 import os from "os"
 import path from "path"
+import { spawnSync } from "child_process"
 import { realpathSync, statSync } from "fs"
 import { ToolFailure } from "@redrob-code/llm"
 import { Duration, Effect, Layer, Schema } from "effect"
@@ -84,21 +85,22 @@ export const description = [
 
 const failure = (message: string) => new ToolFailure({ message })
 
-/** Runs per session so far; the count lives as long as the daemon, like the grant. */
-const runs = new Map<string, number>()
-
-/** For tests: forget a session's run count. */
-export function resetRuns(sessionID?: string) {
-  if (sessionID === undefined) runs.clear()
-  else runs.delete(sessionID)
+/** What the `py` launcher lists as installed (`py -0p`), or "" when it cannot say. */
+function launcherList(py: string): string {
+  return spawnSync(py, ["-0p"], { encoding: "utf8", windowsHide: true, timeout: 5_000 }).stdout ?? ""
 }
 
 /**
- * The Python to run: the `py -3` launcher on Windows when installed (newest 3.x, so a PC with 3.13 and 3.11
- * but no 3.12 works), else `python`, else `python3`; POSIX tries `python3` first. On Windows only a real
- * `.exe` counts: a `.cmd`/`.bat` shim would put cmd.exe and its parsing back between us and the args.
+ * The Python to run: on Windows the `py` launcher when installed, as `py -3.12` when it lists 3.12 (the
+ * doctor's version), else `py -3` (newest 3.x, so a PC with 3.13 and 3.11 but no 3.12 works), else `python`,
+ * else `python3`; POSIX tries `python3` first. On Windows only a real `.exe` counts: a `.cmd`/`.bat` shim
+ * would put cmd.exe and its parsing back between us and the args.
  */
-export function python(platform: NodeJS.Platform = process.platform, find: (cmd: string) => string | null = which) {
+export function python(
+  platform: NodeJS.Platform = process.platform,
+  find: (cmd: string) => string | null = which,
+  installed: (py: string) => string = launcherList,
+) {
   const candidates: Array<[string, string[]]> =
     platform === "win32"
       ? [
@@ -112,7 +114,8 @@ export function python(platform: NodeJS.Platform = process.platform, find: (cmd:
         ]
   for (const [command, args] of candidates) {
     const found = find(command)
-    if (found && (platform !== "win32" || found.toLowerCase().endsWith(".exe"))) return { command: found, args }
+    if (found && (platform !== "win32" || found.toLowerCase().endsWith(".exe")))
+      return { command: found, args: command === "py" && /-(V:)?3\.12\b/.test(installed(found)) ? ["-3.12"] : args }
   }
   return { command: platform === "win32" ? "python" : "python3", args: [] as string[] }
 }
@@ -231,7 +234,9 @@ const layer = Layer.effectDiscard(
           execute: (input, context) =>
             Effect.gen(function* () {
               const skill = (yield* skills.list()).find((item) => item.name === input.skill)
-              if (!skill || path.basename(skill.location) !== "SKILL.md")
+              // Runs and loaded skills last as long as the daemon or the session, like the grant.
+              const state = MobileProfile.skillState(context.sessionID)
+              if (!skill || path.basename(skill.location) !== "SKILL.md" || !state.loaded.has(skill.name))
                 return yield* failure(
                   `${input.skill} is not a loaded skill with scripts. Load it with the skill tool first.`,
                 )
@@ -253,7 +258,7 @@ const layer = Layer.effectDiscard(
               })
               if (refused) return yield* failure(refused)
 
-              const count = runs.get(context.sessionID) ?? 0
+              const count = state.runs
               const resource = `${skill.name}/scripts/${path.relative(path.join(skillRoot, "scripts"), script.file).replaceAll("\\", "/")}`
               yield* permission
                 .assert({
@@ -272,7 +277,7 @@ const layer = Layer.effectDiscard(
                   source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
                 })
                 .pipe(Effect.mapError(() => failure(`Permission to run ${resource} was not given.`)))
-              runs.set(context.sessionID, count + 1)
+              state.runs = count + 1
 
               const interpreter = python()
               const command = ChildProcess.make(

@@ -307,7 +307,12 @@ describe("grant containment", () => {
     expect(MobileProfile.grant(sessionID, os.homedir())).toBe(false)
     // Cleared with the session.
     expect(MobileProfile.grant(sessionID, root)).toBe(true)
+    MobileProfile.skillState(sessionID).loaded.add("docs")
+    MobileProfile.skillState(sessionID).runs = 7
     MobileProfile.clearGrant(sessionID)
     expect(MobileProfile.grantRoot(sessionID)).toBeUndefined()
+    // So are its loaded skills and its script run count.
+    expect(MobileProfile.skillState(sessionID).loaded.size).toBe(0)
+    expect(MobileProfile.skillState(sessionID).runs).toBe(0)
   })
 })
