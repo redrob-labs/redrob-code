@@ -291,13 +291,17 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
     prepare: (input) => prepare(input),
     frames: (first, request, runtime) => {
       let started = false
+      let gzipRefused = false
       const send = (prepared: Prepared): ReturnType<TransportDef<Body, Prepared, unknown>["frames"]> =>
         timed(prepared, request, runtime).pipe(
           Stream.tap(() => Effect.sync(() => void (started = true))),
           Stream.catch((error) => {
             const sent = inputs.get(prepared)
             // Compression refused before any frame arrived: the same request once more, plain.
-            if (!started && sent?.plain !== undefined && compressionRefused(error)) return send(sent.plain)
+            if (!started && sent?.plain !== undefined && compressionRefused(error)) {
+              gzipRefused = true
+              return send(sent.plain)
+            }
             const limit = started || sent === undefined ? undefined : consoleLengthLimit(error)
             const model = sent?.model
             if (sent === undefined || limit === undefined || model === undefined) return Stream.fail(error)
@@ -306,7 +310,7 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
             const remembered = rememberConsoleCharLimit(model, limit)
             return Stream.unwrap(
               prepare(sent.input, remembered ? undefined : { charsByModel: { [model]: limit } }, 2).pipe(
-                Effect.map((next) => timed(next, request, runtime)),
+                Effect.map((next) => send(gzipRefused ? (inputs.get(next)?.plain ?? next) : next)),
               ),
             )
           }),

@@ -8,7 +8,7 @@ import path from "node:path"
  * run there, and it is nobody's project: without this, every step of such a run captured two git
  * snapshot trees of the folder (PLAN-CODE-SPEED-v4 E2). Core `Snapshot.enabled()` reads it.
  */
-export const CONFIG = { snapshots: false } as const
+const CONFIG = { snapshots: false } as const
 
 const CONFIG_TEXT = JSON.stringify(CONFIG, null, 2) + "\n"
 
@@ -19,7 +19,7 @@ export function prepare(folder: string) {
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === CONFIG_TEXT) return
     fs.writeFileSync(file, CONFIG_TEXT)
-  } catch {
-    /* keep snapshots on rather than fail the daemon start */
+  } catch (error) {
+    console.warn(`Could not disable snapshots in the daemon folder: ${String(error)}`)
   }
 }

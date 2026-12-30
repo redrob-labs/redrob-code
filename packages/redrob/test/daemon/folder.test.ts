@@ -1,5 +1,5 @@
 import { $ } from "bun"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
@@ -55,7 +55,11 @@ describe("DaemonFolder", () => {
     const folder = await tmp()
     // A directory where the file should be makes the write fail on every platform.
     await fs.mkdir(path.join(folder, "redrob.json"))
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined)
     expect(() => DaemonFolder.prepare(folder)).not.toThrow()
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0]?.[0])).toContain("Could not disable snapshots")
+    warn.mockRestore()
     await fs.rm(folder, { recursive: true, force: true })
   })
 
