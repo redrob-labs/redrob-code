@@ -33,7 +33,7 @@ const claim: ClaimResult = {
   limits: { maxFiles: 12, maxFileBytes: 10485760, maxBytes: 62914560, maxScriptRuns: 60, lifetimeMinutes: 60 },
 }
 
-const installed: InstalledPackage = { root: tmpdir(), digest: DIGEST, version: "1.0.0", files: new Map() }
+const installed: InstalledPackage = { root: tmpdir(), digest: DIGEST, version: "1.0.0" }
 
 /** Records every call in order; beats answer from `beats` (a value or an error), then plain `running`. */
 function fakeChat(beats: (Beat | ChatError)[] = []) {

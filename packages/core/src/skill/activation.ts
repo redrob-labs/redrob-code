@@ -128,26 +128,44 @@ export const preload = Effect.fn("SkillActivation.preload")(function* (input: {
   }).pipe(Effect.catchCause(() => Effect.succeed(false)))
 })
 
-type Preloader = (input: { readonly sessionID: string; readonly name: string }) => Promise<boolean>
+/** A local line in the session (SPEC-P1-P5 v4, section 6.3 step 8): one synthetic message, as the preload's. */
+export const note = Effect.fn("SkillActivation.note")(function* (input: {
+  readonly sessionID: SessionV2.ID
+  readonly text: string
+}) {
+  const events = yield* EventV2.Service
+  yield* events.publish(SessionEvent.Synthetic, {
+    sessionID: input.sessionID,
+    timestamp: yield* DateTime.now,
+    messageID: SessionMessage.ID.create(),
+    text: input.text,
+  })
+})
+
+/** One location's plain-async entry points, registered by its skill tool. */
+export type Bridge = {
+  readonly preload: (input: { readonly sessionID: string; readonly name: string }) => Promise<boolean>
+  readonly note: (input: { readonly sessionID: string; readonly text: string }) => Promise<void>
+}
 
 const KEY = Symbol.for("redrob.skill.preload")
 
-/** Preloaders by location folder, registered by each location's skill tool (process state, like the grant). */
-function preloaders(): Map<string, Preloader> {
-  const holder = globalThis as unknown as Record<symbol, Map<string, Preloader> | undefined>
+/** Bridges by location folder, registered by each location's skill tool (process state, like the grant). */
+function bridges(): Map<string, Bridge> {
+  const holder = globalThis as unknown as Record<symbol, Map<string, Bridge> | undefined>
   return (holder[KEY] ??= new Map())
 }
 
 const folderKey = (directory: string) =>
   process.platform === "win32" ? path.resolve(directory).toLowerCase() : path.resolve(directory)
 
-/** Registers the preload of one location folder; returns its removal. */
-export function register(directory: string, preloader: Preloader): () => void {
-  const map = preloaders()
+/** Registers the bridge of one location folder; returns its removal. */
+export function register(directory: string, bridge: Bridge): () => void {
+  const map = bridges()
   const id = folderKey(directory)
-  map.set(id, preloader)
+  map.set(id, bridge)
   return () => {
-    if (map.get(id) === preloader) map.delete(id)
+    if (map.get(id) === bridge) map.delete(id)
   }
 }
 
@@ -156,6 +174,17 @@ export function register(directory: string, preloader: Preloader): () => void {
  * (the session's folder). False when that location has no skill tool yet or the preload did nothing.
  */
 export function preloadAt(directory: string, input: { readonly sessionID: string; readonly name: string }) {
-  const preloader = preloaders().get(folderKey(directory))
-  return preloader ? preloader(input).catch(() => false) : Promise.resolve(false)
+  const bridge = bridges().get(folderKey(directory))
+  return bridge ? bridge.preload(input).catch(() => false) : Promise.resolve(false)
+}
+
+/** Writes `note` into a session of the location of `directory`. False when that location is not built. */
+export function noteAt(directory: string, input: { readonly sessionID: string; readonly text: string }) {
+  const bridge = bridges().get(folderKey(directory))
+  return bridge
+    ? bridge.note(input).then(
+        () => true,
+        () => false,
+      )
+    : Promise.resolve(false)
 }

@@ -141,6 +141,15 @@ describe("SkillTool", () => {
             expect(synthetic()).toHaveLength(1)
             expect(asked()).toHaveLength(0)
             expect(MobileProfile.skillState(sessionID).loaded.size).toBe(0)
+
+            // The executor's local line (401) goes in as one synthetic message; another folder has none.
+            const line = "Redrob Drive stopped answering; the PC run was not finished."
+            expect(yield* Effect.promise(() => SkillActivation.noteAt(tmp.path, { sessionID, text: line }))).toBe(true)
+            expect(yield* Effect.promise(() => SkillActivation.noteAt(elsewhere, { sessionID, text: line }))).toBe(
+              false,
+            )
+            expect(synthetic()).toHaveLength(2)
+            expect((synthetic()[1]!.data as { text: string }).text).toBe(line)
             MobileProfile.clearGrant(sessionID)
           }).pipe(Effect.provide(graph))
         }),

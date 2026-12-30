@@ -16,7 +16,7 @@ export const LIMITS = {
 /** Name of the generated manifest at the archive root. */
 export const MANIFEST = ".redrob-package.json"
 /** Install metadata written by the engine; never allowed inside an archive. */
-export const ENGINE_FILES = [".redrob-version", ".redrob-digest", ".redrob-cert.json"]
+export const ENGINE_FILES = [".redrob-version", ".redrob-digest", ".redrob-cert.json", ".redrob-install.json"]
 
 /** Archive rejection; `rule` names the conformance rule that failed. */
 export class PackageError extends Error {

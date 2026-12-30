@@ -62,9 +62,12 @@ const layer = Layer.effectDiscard(
         | PermissionSaved.Service
       >(),
     )
-    const unregister = SkillActivation.register(location.directory, (input) =>
-      runPromise(SkillActivation.preload({ sessionID: SessionV2.ID.make(input.sessionID), name: input.name })),
-    )
+    const unregister = SkillActivation.register(location.directory, {
+      preload: (input) =>
+        runPromise(SkillActivation.preload({ sessionID: SessionV2.ID.make(input.sessionID), name: input.name })),
+      note: (input) =>
+        runPromise(SkillActivation.note({ sessionID: SessionV2.ID.make(input.sessionID), text: input.text })),
+    })
     yield* Effect.addFinalizer(() => Effect.sync(unregister))
 
     yield* tools

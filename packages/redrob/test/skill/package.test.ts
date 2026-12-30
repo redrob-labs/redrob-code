@@ -71,6 +71,7 @@ describe("Package.verifyPackage", () => {
     test("depth over 12", () => one({ name: `${"d/".repeat(12)}x.md` }, "depth"))
     test("non-UTF-8 name bytes", () => one({ name: "caf\u00e9.md", flags: 0 }, "encoding"))
     test("engine metadata file", () => one({ name: ".redrob-version" }, "reserved"))
+    test("install record", () => one({ name: ".redrob-install.json" }, "reserved"))
   })
 
   describe("names", () => {

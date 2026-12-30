@@ -16,6 +16,7 @@ import { Global } from "@redrob-code/core/global"
 import { InstallationVersion } from "@redrob-code/core/installation/version"
 import { MobileProfile } from "@redrob-code/core/permission/mobile"
 import { RunScope } from "@redrob-code/core/permission/run-scope"
+import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
 import {
@@ -65,8 +66,6 @@ export type InstalledPackage = {
   /** Bare 64-hex archive digest from `.redrob-digest`. */
   readonly digest: string
   readonly version: string
-  /** Manifest files: normalized package-relative path to SHA-256 hex. */
-  readonly files: ReadonlyMap<string, string>
 }
 
 export type ExecutorOptions = {
@@ -80,16 +79,12 @@ export type ExecutorOptions = {
   /** The folder holding run folders; default `run_root()`. */
   readonly runRoot?: () => Promise<string>
   readonly fetch?: Fetch
-  /**
-   * The E6 preload (core `skill/activation.ts`). shortcut: it runs in the engine's Effect runtime,
-   * which the desk cannot reach over the daemon API; unwired, the model loads the skill itself.
-   */
-  readonly preload?: (sessionId: string, skill: string) => Promise<void>
-  /**
-   * Writes a local line into the session as a synthetic event. shortcut: no daemon route publishes
-   * one; unwired, the line goes to the desk log and the sweep (U9) closes the Chat message.
-   */
-  readonly note?: (sessionId: string, text: string) => Promise<void>
+  /** The E6 preload; default `SkillActivation.preloadAt` in the session's folder. False keeps the ordinary skill load. */
+  readonly preload?: (folder: string, sessionId: string, skill: string) => Promise<boolean>
+  /** Writes a local line into the session as a synthetic message; default `SkillActivation.noteAt`. */
+  readonly note?: (folder: string, sessionId: string, text: string) => Promise<boolean>
+  /** Re-pulls the configured skill indexes once (a wake for a digest not installed); default over the daemon. */
+  readonly refresh?: () => Promise<void>
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -146,12 +141,6 @@ const settled = (error: unknown) =>
 
 // -- installed package -----------------------------------------------------------------------------
 
-/** PURE. A package-relative path as the run scope keys it: NFC, `/`, case-folded on Windows. */
-export function scopeKey(file: string, platform: NodeJS.Platform = process.platform): string {
-  const value = file.normalize("NFC").replaceAll("\\", "/")
-  return platform === "win32" ? value.toLowerCase() : value
-}
-
 const bareHex = (value: unknown) => {
   const raw =
     typeof value === "string"
@@ -172,27 +161,11 @@ export async function installedPackage(
   const root = await realpath(path.join(cache, skill)).catch(() => undefined)
   if (!root) return undefined
   const text = (name: string) => readFile(path.join(root, name), "utf8").catch(() => undefined)
-  const [digest, version, manifest] = await Promise.all([
-    text(".redrob-digest"),
-    text(".redrob-version"),
-    text(".redrob-package.json"),
-  ])
+  const [digest, version] = await Promise.all([text(".redrob-digest"), text(".redrob-version")])
   const bare = bareHex(digest)
-  if (!bare || !version?.trim() || !manifest) return undefined
-  let listed: unknown
-  try {
-    listed = (JSON.parse(manifest) as { files?: unknown }).files
-  } catch {
-    return undefined
-  }
-  if (!Array.isArray(listed)) return undefined
-  const files = new Map<string, string>()
-  for (const item of listed as { path?: unknown; sha256?: unknown }[]) {
-    const hash = bareHex(item?.sha256)
-    if (typeof item?.path !== "string" || !hash) return undefined
-    files.set(scopeKey(item.path), hash)
-  }
-  return { root, digest: bare, version: version.trim(), files }
+  if (!bare || !version?.trim()) return undefined
+  // The manifest and install record are checked by RunScope.fromPackage when the scope is set.
+  return { root, digest: bare, version: version.trim() }
 }
 
 // -- context import (spec 6.3 step 5) --------------------------------------------------------------
@@ -408,6 +381,8 @@ type Running = {
   auth: ExecutorAuth
   seq: number
   sessionId?: string
+  /** The session's folder (its location). */
+  folder?: string
   folderName?: string
   ending?: Ending
   /** The beat in flight, if any. */
@@ -504,7 +479,14 @@ export class ExecutorRunner {
   async wake(wake: DeskRunPayload): Promise<void> {
     const id = wake.runId
     if (active.has(id) || (await readEntries())[id]) return
-    const installed = await this.installed(wake.skill)
+    let installed = await this.installed(wake.skill)
+    if (installed?.digest !== wake.digest) {
+      // One re-pull of the skill indexes (redrob skill/discovery.ts installs the published archive), then look again.
+      await (this.options.refresh ?? (() => this.refresh()))().catch((error) =>
+        this.log.warn(`executor: skill refresh failed: ${message(error)}`),
+      )
+      installed = await this.installed(wake.skill)
+    }
     if (installed?.digest !== wake.digest) {
       // The nonce window is short; U2r re-issues once the package is here.
       this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here; wake dropped`)
@@ -597,6 +579,7 @@ export class ExecutorRunner {
     if (created.status >= 300 || typeof sessionId !== "string")
       throw new Error(`could not start a session on this computer (${created.status})`)
     state.sessionId = sessionId
+    state.folder = folder
     await patchEntry(claim.id, { sessionId })
     // Nobody is at the screen: edits inside the run folder run; the card's grant covers the package.
     MobileProfile.mark(sessionId, "edits")
@@ -608,9 +591,10 @@ export class ExecutorRunner {
     state.timer = setInterval(() => void this.beat(state), this.beatMs)
     state.timer.unref?.()
 
-    await this.options
-      .preload?.(sessionId, claim.skill.name)
-      .catch((error) => this.log.warn(`executor: preload of ${claim.skill.name} failed: ${message(error)}`))
+    // False (an ask, a deny, no such skill): the model loads the skill itself, as today.
+    await (this.options.preload ?? ((...args) => this.preload(...args)))(folder, sessionId, claim.skill.name).catch(
+      (error) => this.log.warn(`executor: preload of ${claim.skill.name} failed: ${message(error)}`),
+    )
     const sent = await this.daemon.raw("POST", `/api/session/${sessionId}/prompt`, {
       prompt: { text: prompt(claim, folder, inputs) },
     })
@@ -640,19 +624,46 @@ export class ExecutorRunner {
       return
     }
     try {
-      RunScope.set({
+      // fromPackage checks the manifest and install record against the digest; undefined: no scope.
+      const scope = RunScope.fromPackage({
         sessionId,
         skill: claim.skill.name,
         version: pkg.version,
         digest: pkg.digest,
         root: pkg.root,
-        entries: new Set([scopeKey(claim.skill.entry)]),
-        files: pkg.files,
+        entries: [claim.skill.entry],
       })
+      if (scope) RunScope.set(scope)
+      else this.log.warn(`executor: ${claim.skill.name} install record does not match; its scripts will ask`)
     } catch (error) {
       // Without a scope every package script asks, as today.
       this.log.warn(`executor: run scope not set: ${message(error)}`)
     }
+  }
+
+  /** E6: builds the session's location (any session route does), then preloads the skill there. */
+  private async preload(folder: string, sessionId: string, skill: string): Promise<boolean> {
+    await this.daemon.raw("GET", `/api/session/${sessionId}`)
+    return SkillActivation.preloadAt(folder, { sessionID: sessionId, name: skill })
+  }
+
+  /** The 401 line as a synthetic message; the location is built first, as for the preload. */
+  private async note(folder: string, sessionId: string, text: string): Promise<boolean> {
+    await this.daemon.raw("GET", `/api/session/${sessionId}`)
+    return SkillActivation.noteAt(folder, { sessionID: sessionId, text })
+  }
+
+  /**
+   * One re-pull of `skills.urls`: the v1 skill service pulls them when an instance starts, so the desk
+   * folder's instance is disposed and listed again (existing routes; no new one).
+   */
+  private async refresh(): Promise<void> {
+    const dir = path.dirname(executorPath())
+    await mkdir(dir, { recursive: true })
+    const query = `?directory=${encodeURIComponent(dir)}`
+    await this.daemon.raw("POST", `/instance/dispose${query}`)
+    const listed = await this.daemon.raw("GET", `/skill${query}`)
+    if (listed.status >= 300) throw new Error(`skill list answered ${listed.status}`)
   }
 
   /** Follows the turn to its end, or until a beat asks the run to stop (undefined then). */
@@ -723,9 +734,13 @@ export class ExecutorRunner {
     if (state.sessionId) await this.interrupt(state.sessionId).catch(() => false)
     if (state.ending === "cancelled") return { status: "cancelled" }
     if (state.ending === "unauthorized") {
-      if (state.sessionId && this.options.note)
-        await this.options.note(state.sessionId, STOPPED_ANSWERING_TEXT).catch(() => undefined)
-      else this.log.warn(`executor: ${STOPPED_ANSWERING_TEXT}`)
+      // The Chat API refused the key, so nothing reaches Chat; the line goes into the PC session and the sweep (U9) closes the Chat message.
+      const note = this.options.note ?? ((...args) => this.note(...args))
+      const written =
+        state.sessionId && state.folder
+          ? await note(state.folder, state.sessionId, STOPPED_ANSWERING_TEXT).catch(() => false)
+          : false
+      if (!written) this.log.warn(`executor: ${STOPPED_ANSWERING_TEXT}`)
     }
     return undefined
   }
