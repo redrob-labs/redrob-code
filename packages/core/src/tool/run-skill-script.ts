@@ -12,6 +12,7 @@ import { Location } from "../location"
 import { AppProcess } from "../process"
 import { PermissionV2 } from "../permission"
 import { MobileProfile } from "../permission/mobile"
+import { PositiveInt } from "../schema"
 import { SkillV2 } from "../skill"
 import { which } from "../util/which"
 import { BashTool } from "./bash"
@@ -26,9 +27,9 @@ export const MAX_ARG_CHARS = 1024
 export const RUN_CAP = 40
 /** Flags whose value the script writes: such a value may not point into the skill folder. */
 const WRITE_FLAGS = new Set(["--out", "--output", "-o", "--save", "--write"])
-/** Bash's default and maximum, in seconds: a build takes 60-100 s, a cold scan with stress about 600-720 s. */
-export const DEFAULT_TIMEOUT_S = BashTool.DEFAULT_TIMEOUT_MS / 1_000
-export const MAX_TIMEOUT_S = BashTool.MAX_TIMEOUT_MS / 1_000
+/** Default and maximum, in seconds, apart from bash's: a build takes 60-100 s, a cold scan with stress about 600-720 s. */
+export const DEFAULT_TIMEOUT_S = 900
+export const MAX_TIMEOUT_S = 1_800
 
 export const Input = Schema.Struct({
   skill: Schema.String.annotate({ description: "The name of a skill loaded with the skill tool" }),
@@ -39,14 +40,13 @@ export const Input = Schema.Struct({
     .check(Schema.isMaxLength(MAX_ARGS))
     .pipe(Schema.optional)
     .annotate({ description: `Command-line arguments, at most ${MAX_ARGS}, each at most ${MAX_ARG_CHARS} characters` }),
-  timeout: Schema.Number.check(Schema.isGreaterThan(0))
-    .pipe(Schema.optional)
-    .annotate({
-      description: `Seconds before the run is stopped. Defaults to ${DEFAULT_TIMEOUT_S}; values above ${MAX_TIMEOUT_S} are clamped to it.`,
-    }),
+  // An integer, as in bash: Schema.Number's JSON Schema has string branches, and the model sent "600".
+  timeout: PositiveInt.pipe(Schema.optional).annotate({
+    description: `Seconds before the run is stopped. Defaults to ${DEFAULT_TIMEOUT_S}; values above ${MAX_TIMEOUT_S} are clamped to it.`,
+  }),
 })
 
-/** The run's time limit in ms: the default, or the asked seconds clamped to bash's maximum. */
+/** The run's time limit in ms: the default, or the asked seconds clamped to the maximum. */
 export function timeoutMs(seconds?: number) {
   return Math.min(seconds ?? DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S) * 1_000
 }

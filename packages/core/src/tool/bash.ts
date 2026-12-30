@@ -87,9 +87,13 @@ const externalCommandDirectories = Effect.fn("BashTool.externalCommandDirectorie
   for (const token of shellTokens(command)) {
     const value = unquote(token).replace(/[;,|&]+$/, "")
     if (!path.isAbsolute(value)) continue
-    const resolved = yield* fs.resolve(value)
-    if (FSUtil.contains(cwd, resolved)) continue
-    directories.add(yield* fs.resolve(path.dirname(resolved)))
+    // Advisory only: skip a token that cannot be resolved (`/d` -> an empty removable D: gives EUNKNOWN).
+    const resolved = yield* fs.resolve(value).pipe(Effect.catchDefect(() => Effect.succeed(undefined)))
+    if (resolved === undefined || FSUtil.contains(cwd, resolved)) continue
+    const directory = yield* fs
+      .resolve(path.dirname(resolved))
+      .pipe(Effect.catchDefect(() => Effect.succeed(undefined)))
+    if (directory !== undefined) directories.add(directory)
   }
   return [...directories]
 })
