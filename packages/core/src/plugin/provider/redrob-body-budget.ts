@@ -558,20 +558,41 @@ export const describeConsoleSwitch = (change: ConsoleModelSwitch) =>
   `(${change.reason === "no-image-input" ? `${change.from} takes no images` : `the images do not fit ${change.from}'s limit`}); ` +
   `the next step goes back to ${change.from}`
 
+/** One console send, reported before it goes out. */
+export interface ConsoleAttempt {
+  /** 1 for the first send, 2 for the one re-send at the character limit the console reported. */
+  readonly attempt: number
+  /** UTF-8 bytes of the body actually sent. */
+  readonly bytes: number
+  /** Whether the budgeter (or the vision routing) rewrote the body. */
+  readonly budgeted: boolean
+  /** Bytes the budgeter cut from the original body. */
+  readonly cutBytes: number
+}
+
 /**
  * Sends a console request budgeted (and routed, for images) to the limits known for its model.
  * When the console answers 400/413 "longer than this model accepts (N characters ...)", N is
  * remembered for the model that was sent (not for a router id) and the same request is re-sent
  * once, budgeted to it, before the error is handed back (the session runner then compacts, which
- * this budget also covers). Used by both V1 fetch wrappers.
+ * this budget also covers). Used by both V1 fetch wrappers. `onAttempt` hears each send before it
+ * goes out, for the per-request timing log.
  */
 export async function sendConsoleBudgeted(
   text: string,
   send: (body: string) => Promise<Response>,
   onSwitch?: (change: ConsoleModelSwitch) => void,
+  onAttempt?: (attempt: ConsoleAttempt) => void,
 ) {
+  const report = (attempt: number, body: string) => {
+    if (!onAttempt) return
+    const bytes = Buffer.byteLength(body)
+    const budgeted = body !== text
+    onAttempt({ attempt, bytes, budgeted, cutBytes: budgeted ? Math.max(0, Buffer.byteLength(text) - bytes) : 0 })
+  }
   const first = routeConsoleBodyText(text)
   if (first.switched) onSwitch?.(first.switched)
+  report(1, first.body)
   const response = await send(first.body)
   if (response.status !== 400 && response.status !== 413) return response
   const limit = parseConsoleCharLimit(
@@ -586,5 +607,6 @@ export async function sendConsoleBudgeted(
   const retry = routeConsoleBodyText(text, remembered ? undefined : { charsByModel: { [model]: limit } })
   if (retry.body === first.body) return response
   if (retry.switched) onSwitch?.(retry.switched)
+  report(2, retry.body)
   return send(retry.body)
 }

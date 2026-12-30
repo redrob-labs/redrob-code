@@ -44,7 +44,7 @@ import {
   consoleModelID,
   type ConsoleModelInfo,
 } from "@redrob-code/core/plugin/provider/redrob-constants"
-import { sendConsoleBudgeted } from "@redrob-code/core/plugin/provider/redrob-body-budget"
+import { sendConsoleBudgeted, type ConsoleAttempt } from "@redrob-code/core/plugin/provider/redrob-body-budget"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
@@ -107,6 +107,80 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
     status: res.status,
     statusText: res.statusText,
   })
+}
+
+/** Where one console request's time went. Sizes and timings only, never prompt content. */
+export interface ConsoleTiming extends ConsoleAttempt {
+  readonly session?: string
+  /** Epoch ms the request went out. */
+  readonly sentAt: number
+  /** Ms from sending to the response headers. */
+  readonly headersMs?: number
+  /** Ms from sending to the first chunk carrying model output (text, reasoning or a tool call). */
+  readonly firstDeltaMs?: number
+  readonly status?: number
+  readonly requestId?: string
+  /** Error name when the send failed (a header timeout, an abort). */
+  readonly error?: string
+}
+
+// The console's first chunk only announces the role; output chunks name one of these fields.
+const OUTPUT_DELTA = /"(?:content|reasoning_content|tool_calls)":(?!null|"")/
+
+const requestId = (headers: Headers) =>
+  headers.get("x-redrob-request-id") ?? headers.get("x-request-id") ?? headers.get("x-vercel-id") ?? undefined
+
+/**
+ * Wraps a console send so each attempt logs one ConsoleTiming line (REVIEW-15 finding 4: the 300 s
+ * header timeout and a budgeter re-send both look like a silent first-output wait). `onAttempt`
+ * goes to sendConsoleBudgeted. The line is logged at the first output chunk, at the end of a stream
+ * without one, or at once for an error response. shortcut: a field name split across two chunks is
+ * seen one chunk late; fine at the second scale this measures.
+ */
+export function timeConsoleSend(
+  send: (body: string) => Promise<Response>,
+  session: string | undefined,
+  log: (timing: ConsoleTiming) => void,
+) {
+  let current: ConsoleAttempt | undefined
+  const timed = async (body: string) => {
+    const attempt = current ?? { attempt: 1, bytes: Buffer.byteLength(body), budgeted: false, cutBytes: 0 }
+    const sentAt = Date.now()
+    const response = await send(body).catch((error: unknown) => {
+      log({ session, ...attempt, sentAt, error: error instanceof Error ? error.name : String(error) })
+      throw error
+    })
+    const line = {
+      session,
+      ...attempt,
+      sentAt,
+      headersMs: Date.now() - sentAt,
+      status: response.status,
+      requestId: requestId(response.headers),
+    }
+    if (!response.ok || !response.body) {
+      log(line)
+      return response
+    }
+    let logged = false
+    const done = (firstDeltaMs?: number) => {
+      if (logged) return
+      logged = true
+      log({ ...line, firstDeltaMs })
+    }
+    const decoder = new TextDecoder()
+    const stream = response.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          if (!logged && OUTPUT_DELTA.test(decoder.decode(chunk, { stream: true }))) done(Date.now() - sentAt)
+          controller.enqueue(chunk)
+        },
+        flush: () => done(),
+      }),
+    )
+    return new Response(stream, { headers: response.headers, status: response.status, statusText: response.statusText })
+  }
+  return { send: timed, onAttempt: (attempt: ConsoleAttempt) => void (current = attempt) }
 }
 
 function timeoutController(ms: number) {
@@ -1473,6 +1547,8 @@ const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
+    // The SDK fetch wrappers below are plain async; this runs their log lines on the engine's loggers.
+    const logBridge = yield* EffectBridge.make()
 
     const state = yield* InstanceState.make<State>(() =>
       Effect.gen(function* () {
@@ -2001,9 +2077,15 @@ const layer = Layer.effect(
           // conversation at N characters (400 "longer than this model accepts"). Every console
           // request (compaction included) is shrunk to both limits here, and re-sent once with the
           // character limit the model reports. See packages/core/src/plugin/provider/redrob-body-budget.ts.
+          const consoleSend = (body: string) => {
+            const timed = timeConsoleSend(send, new Headers(opts.headers).get("x-session-id") ?? undefined, (line) =>
+              logBridge.fork(Effect.logInfo("console request timing", line)),
+            )
+            return sendConsoleBudgeted(body, timed.send, undefined, timed.onAttempt)
+          }
           const res = await (
             model.providerID === "redrob" && typeof opts.body === "string" && opts.method === "POST"
-              ? sendConsoleBudgeted(opts.body, send)
+              ? consoleSend(opts.body)
               : send(opts.body)
           ).finally(() => headerTimeoutCtl?.clear())
 
