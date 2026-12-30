@@ -110,6 +110,16 @@ const parseFailed = () =>
     },
   })
 
+const characterLimit = (limit: number) =>
+  json(400, {
+    error: {
+      message: `The conversation is longer than this model accepts (${limit.toLocaleString("en-US")} characters across all messages, counting an inline image or audio clip at the size of its payload).`,
+      type: "invalid_request_error",
+      param: "messages",
+      code: null,
+    },
+  })
+
 /** Runs `effect` with a logger that keeps the fields of every "console request timing" line. */
 const withTimings = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
   const timings: Record<string, unknown>[] = []
@@ -260,6 +270,33 @@ describe("console request gzip", () => {
       expect(server.seen).toHaveLength(2)
       expect(server.seen.map((item) => item.encoding)).toEqual(["gzip", "gzip"])
       expect(server.seen[1]!.json.length).toBeLessThan(server.seen[0]!.json.length)
+    }),
+  )
+
+  it.effect("stops after one re-budgeted resend when the console lowers its limit again", () =>
+    Effect.gen(function* () {
+      const server = consoleServer([
+        () => characterLimit(40_000),
+        () => characterLimit(30_000),
+        () => characterLimit(20_000),
+      ])
+      const exit = yield* send(server, { prompt: big("limit", 80_000) }).pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(server.seen).toHaveLength(2)
+    }),
+  )
+
+  it.effect("stops after one plain re-budgeted resend when gzip was refused first", () =>
+    Effect.gen(function* () {
+      const server = consoleServer([
+        refused415,
+        () => characterLimit(40_000),
+        () => characterLimit(30_000),
+        () => characterLimit(20_000),
+      ])
+      const exit = yield* send(server, { prompt: big("limit", 80_000) }).pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(server.seen.map((item) => item.encoding)).toEqual(["gzip", null, null])
     }),
   )
 

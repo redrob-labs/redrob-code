@@ -17,6 +17,8 @@ export const LIMITS = {
 const MANIFEST = ".redrob-package.json"
 /** Install metadata written by the engine; never allowed inside an archive. */
 const ENGINE_FILES = [".redrob-version", ".redrob-digest", ".redrob-cert.json"]
+/** Files only a package install writes; the per-file path removes them so no stale record survives. */
+export const ARCHIVE_ONLY_FILES = [".redrob-digest", MANIFEST, ".redrob-cert.json"]
 
 /** Archive rejection; `rule` names the conformance rule that failed. */
 export class PackageError extends Error {

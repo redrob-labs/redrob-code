@@ -106,6 +106,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
 
     const fetchBytes = Effect.fn("Discovery.fetchBytes")(function* (url: string, limit: number) {
       const res = yield* http.execute(HttpClientRequest.get(url)).pipe(
+        // Every redirect is refused, same-origin too: published packages are static files that never redirect.
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
       )
       const length = res.headers["content-length"]
@@ -143,7 +144,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
 
       if (version === undefined || current === version) {
         yield* Effect.forEach(
-          [".redrob-digest", ".redrob-package.json", ".redrob-cert.json"],
+          Package.ARCHIVE_ONLY_FILES,
           (file) => fs.remove(path.join(root, file), { force: true }).pipe(Effect.ignore),
           { discard: true },
         )
@@ -262,13 +263,21 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
                 ? undefined
                 : yield* Schema.decodeUnknownEffect(IndexPackage)(skill.package).pipe(
                     Effect.catch((error) =>
-                      Effect.logWarning("invalid skill package entry; using per-file download", {
+                      Effect.logWarning("invalid skill package entry", {
                         skill: skill.name,
                         error,
                       }).pipe(Effect.as(undefined)),
                     ),
                   )
-            if (pkg === undefined || skill.version === undefined) yield* pullFiles(skill, root, host)
+            // A malformed package entry keeps an existing package install; per-file runs only when none exists.
+            const keepPackage =
+              skill.package !== undefined &&
+              pkg === undefined &&
+              (yield* fs.existsSafe(path.join(root, ".redrob-digest"))) &&
+              (yield* installed())
+            if (keepPackage) {
+              // the current package install stays as it is
+            } else if (pkg === undefined || skill.version === undefined) yield* pullFiles(skill, root, host)
             else {
               yield* pullPackage(skill, pkg, skill.version, root, index)
               const lkg = `${root}.lkg`

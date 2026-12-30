@@ -280,6 +280,27 @@ describe("Discovery.pull with packages", () => {
     }),
   )
 
+  it.live("keeps an installed package when a later package entry is malformed", () =>
+    Effect.gen(function* () {
+      const name = "bad-package-update"
+      publish(name, "1", "# One")
+      const discovery = yield* Discovery.Service
+      yield* discovery.pull(base)
+      const root = path.join(cacheDir, name)
+      const digest = yield* text(path.join(root, ".redrob-digest"))
+
+      publish(name, "2", "# Two")
+      state.get(name)!.packageOverride = { url: "/bad.zip", bytes: "12" }
+      yield* discovery.pull(base)
+
+      expect(yield* text(path.join(root, "SKILL.md"))).toBe("# One")
+      expect(yield* text(path.join(root, ".redrob-version"))).toBe("1")
+      expect(yield* text(path.join(root, ".redrob-digest"))).toBe(digest)
+      expect(hits.file.get(name)).toBeUndefined()
+      state.delete(name)
+    }),
+  )
+
   it.live("refuses cross-origin package and record URLs", () =>
     Effect.gen(function* () {
       publish("foreign-package", "1", "# Package fallback")
@@ -297,9 +318,18 @@ describe("Discovery.pull with packages", () => {
     }),
   )
 
-  it.live("does not follow a package redirect to another origin", () =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => Bun.serve({ port: 0, fetch: () => new Response("unexpected") })),
+  it.live("does not follow a package redirect to another origin", () => {
+    let targetHits = 0
+    return Effect.acquireUseRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          fetch: () => {
+            targetHits++
+            return new Response(state.get("redirected-package")!.zip as Uint8Array<ArrayBuffer>)
+          },
+        }),
+      ),
       (target) =>
         Effect.gen(function* () {
           publish("redirected-package", "1", "# Redirect fallback")
@@ -309,12 +339,13 @@ describe("Discovery.pull with packages", () => {
           const discovery = yield* Discovery.Service
           yield* discovery.pull(base)
           expect(yield* text(path.join(cacheDir, "redirected-package", "SKILL.md"))).toBe("# Redirect fallback")
+          expect(targetHits).toBe(0)
           expect(hits.file.get("redirected-package")).toBe(2)
           state.delete("redirected-package")
         }),
       (target) => Effect.sync(() => void target.stop()),
-    ),
-  )
+    )
+  })
 
   it.live("removes package metadata when the index rolls back to per-file delivery", () =>
     Effect.gen(function* () {

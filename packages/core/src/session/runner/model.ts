@@ -310,7 +310,8 @@ const withConsoleBodyBudget = <Body, Prepared extends object>(
             const remembered = rememberConsoleCharLimit(model, limit)
             return Stream.unwrap(
               prepare(sent.input, remembered ? undefined : { charsByModel: { [model]: limit } }, 2).pipe(
-                Effect.map((next) => send(gzipRefused ? (inputs.get(next)?.plain ?? next) : next)),
+                // The one re-budgeted resend goes out directly (not through `send`), plain once gzip was refused.
+                Effect.map((next) => timed(gzipRefused ? (inputs.get(next)?.plain ?? next) : next, request, runtime)),
               ),
             )
           }),
