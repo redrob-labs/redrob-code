@@ -158,6 +158,9 @@ const layer = Layer.effectDiscard(
               const command = ChildProcess.make(input.command, [], {
                 cwd: target.canonical,
                 shell,
+                ...(process.platform === "win32"
+                  ? { env: { NoDefaultCurrentDirectoryInExePath: "1" }, extendEnv: true }
+                  : {}),
                 stdin: "ignore",
                 detached: process.platform !== "win32",
                 forceKillAfter: Duration.seconds(3),

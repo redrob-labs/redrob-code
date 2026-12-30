@@ -161,7 +161,13 @@ const layer = Layer.effect(
       if (MobileProfile.isMobile(input.sessionID)) {
         const resources = input.resources.length > 0 ? input.resources : ["*"]
         const effects = resources.map((resource) =>
-          MobileProfile.decide(input.sessionID, input.action, resource, evaluate(input.action, resource, rules).effect),
+          MobileProfile.decide(
+            input.sessionID,
+            input.action,
+            resource,
+            evaluate(input.action, resource, rules).effect,
+            input.metadata,
+          ),
         )
         const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
         return { effect, rules }
@@ -253,6 +259,37 @@ const layer = Layer.effect(
                 reply: "reject",
               })
               yield* Deferred.fail(item.deferred, new DeclinedError())
+              pending.delete(id)
+            }
+            return
+          }
+
+          // A device's `always` is never saved. On an outside folder that offered it (`save`, set only for an
+          // existing folder) it grants that folder for the session's run (permission/mobile.ts); on anything
+          // else it is `once`. Then the session's other pending requests the grant now covers go through.
+          if (MobileProfile.isMobile(existing.request.sessionID)) {
+            const folder = existing.request.save?.[0]?.replace(/[\\/]\*$/, "")
+            const granted =
+              input.reply === "always" &&
+              existing.request.action === "external_directory" &&
+              folder !== undefined &&
+              folder !== existing.request.save?.[0] &&
+              MobileProfile.grant(existing.request.sessionID, folder)
+            yield* Deferred.succeed(existing.deferred, undefined)
+            pending.delete(input.requestID)
+            if (!granted) return
+            for (const [id, item] of pending) {
+              if (item.request.sessionID !== existing.request.sessionID) continue
+              const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
+                EffectRuntime.catchTag("Session.NotFoundError", () => EffectRuntime.succeed(undefined)),
+              )
+              if (result?.effect !== "allow") continue
+              yield* events.publish(Event.Replied, {
+                sessionID: item.request.sessionID,
+                requestID: item.request.id,
+                reply: "always",
+              })
+              yield* Deferred.succeed(item.deferred, undefined)
               pending.delete(id)
             }
             return

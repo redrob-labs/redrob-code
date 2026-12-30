@@ -24,7 +24,7 @@ describe("read-only commands", () => {
     "git ls-files | xargs grep -l x",
     "awk '{print $1}' a.ts",
     "ls -la /tmp/rp/ && identify /tmp/rp/a.png",
-  ])("%s", (command) => expect(isReadOnlyCommand(command)).toBe(true))
+  ])("%s", (command) => expect(isReadOnlyCommand(command, "linux")).toBe(true))
 
   test.each([
     "rm -rf node_modules",
@@ -53,7 +53,7 @@ describe("read-only commands", () => {
     "awk '{print > \"out\"}' a",
     "awk 'BEGIN{system(\"rm x\")}'",
     "",
-  ])("not: %s", (command) => expect(isReadOnlyCommand(command)).toBe(false))
+  ])("not: %s", (command) => expect(isReadOnlyCommand(command, "linux")).toBe(false))
 
   test("edits mode runs read-only commands and still asks for others", () => {
     MobileProfile.mark("s-ro", "edits")

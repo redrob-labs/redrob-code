@@ -344,7 +344,8 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
   return ChildProcess.make(Shell.utf8(shell, command), [], {
     shell,
     cwd,
-    env,
+    // cmd looks for a bare command name in cwd before PATH, so an agent-written findstr.bat would run as a reader.
+    env: process.platform === "win32" ? { ...env, NoDefaultCurrentDirectoryInExePath: "1" } : env,
     stdin: "ignore",
     detached: process.platform !== "win32",
   })

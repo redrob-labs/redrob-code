@@ -1,10 +1,12 @@
 import fs from "fs/promises"
+import os from "os"
 import path from "path"
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer, Schema } from "effect"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
 import { Location } from "@redrob-code/core/location"
 import { LocationMutation } from "@redrob-code/core/location-mutation"
+import { MobileProfile } from "@redrob-code/core/permission/mobile"
 import { AbsolutePath } from "@redrob-code/core/schema"
 import { tmpdir } from "./fixture/tmpdir"
 import { location } from "./fixture/location"
@@ -168,6 +170,62 @@ describe("LocationMutation", () => {
       ),
     ),
   )
+
+  it.live("external save only for existing safe folder", () =>
+    withTmp((directory) =>
+      withTmp((outside) =>
+        Effect.gen(function* () {
+          const mutation = yield* LocationMutation.Service
+          const root = yield* Effect.promise(() => fs.realpath(outside))
+          const folder = path.join(root, "*").replaceAll("\\", "/")
+          // The folder itself exists: a file in it, the folder read as a directory, a file read in it.
+          yield* Effect.promise(() => fs.writeFile(path.join(outside, "a.txt"), "a"))
+          expect((yield* mutation.resolve({ path: path.join(outside, "new.txt") })).externalDirectory?.save).toBe(folder)
+          expect((yield* mutation.resolve({ path: outside, kind: "directory" })).externalDirectory?.save).toBe(folder)
+          expect(
+            (yield* mutation.resolve({ path: path.join(outside, "a.txt"), kind: "directory" })).externalDirectory?.save,
+          ).toBe(folder)
+          // Not yet there: only the nearer existing ancestor would be approved, so nothing is offered.
+          const missing = yield* mutation.resolve({ path: path.join(outside, "run", "nested", "x.md") })
+          expect(missing.externalDirectory).toMatchObject({ directory: root, resource: folder })
+          expect(missing.externalDirectory?.save).toBeUndefined()
+          expect(
+            (yield* mutation.resolve({ path: path.join(outside, "run"), kind: "directory" })).externalDirectory?.save,
+          ).toBeUndefined()
+          expect(LocationMutation.externalDirectoryPermission(missing.externalDirectory!).save).toBeUndefined()
+          // A drive root and home are never offered whole.
+          const drive = yield* mutation.resolve({ path: path.join(path.parse(root).root, "c1-missing.txt") })
+          expect(drive.externalDirectory?.save).toBeUndefined()
+          const home = yield* mutation.resolve({ path: path.join(os.homedir(), "c1-missing.txt") })
+          expect(home.externalDirectory?.save).toBeUndefined()
+        }).pipe(provide(directory)),
+      ),
+    ),
+  )
+
+  test("external save only for existing safe folder: the folder rules", () => {
+    const winHome = "C:\\Users\\felix"
+    for (const folder of [
+      "\\\\server\\share\\run",
+      "//server/share/run",
+      "\\\\?\\C:\\kbd\\run",
+      "\\\\.\\C:\\kbd",
+      "C:\\",
+      "c:/",
+      "C:kbd",
+      "\\kbd",
+      "C:\\Users",
+      "C:\\Users\\felix",
+      "c:\\users\\FELIX\\",
+    ])
+      expect(MobileProfile.grantable(folder, winHome, "win32")).toBe(false)
+    expect(MobileProfile.grantable("C:\\kbd\\run", winHome, "win32")).toBe(true)
+    expect(MobileProfile.grantable("C:\\Users\\felix\\kbd", winHome, "win32")).toBe(true)
+    expect(MobileProfile.grantable("C:\\Users\\felixx", winHome, "win32")).toBe(true)
+    for (const folder of ["/", "/home", "/home/u", "/home/u/", "relative/run"])
+      expect(MobileProfile.grantable(folder, "/home/u", "linux")).toBe(false)
+    expect(MobileProfile.grantable("/home/u/run", "/home/u", "linux")).toBe(true)
+  })
 
   test("ignores unknown mutation input fields", () => {
     expect(Object.keys(LocationMutation.ResolveInput.fields)).toEqual(["path", "kind"])

@@ -4,6 +4,7 @@ import path from "path"
 import { define } from "./internal"
 import { Effect } from "effect"
 import { AgentV2 } from "../agent"
+import { appDirectory } from "../config/plugin/skill"
 import { Global } from "../global"
 import { Location } from "../location"
 import { PermissionV2 } from "../permission"
@@ -98,7 +99,14 @@ export const Plugin = define({
   effect: Effect.fn(function* (ctx) {
     const location = yield* Location.Service
     const worktree = location.directory
-    const whitelistedDirs = [TRUNCATION_GLOB, path.join(Global.Path.tmp, "*")]
+    // Skill roots too, as in the v1 agent: installed skills (skill/discovery.ts) and the skills an app put
+    // for this directory (config/plugin/skill.ts). On a device only reads use these (permission/mobile.ts).
+    const whitelistedDirs = [
+      TRUNCATION_GLOB,
+      path.join(Global.Path.tmp, "*"),
+      path.join(Global.Path.cache, "skills", "*"),
+      path.join(appDirectory(Global.Path.state, worktree), "skills", "*"),
+    ]
     const readonlyExternalDirectory: PermissionV2.Ruleset = [
       { action: "external_directory", resource: "*", effect: "ask" },
       ...whitelistedDirs.map(

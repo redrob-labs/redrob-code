@@ -30,8 +30,18 @@ const NONE: CachePolicyObject = {}
 //   - "auto"      → tools + system + latest user msg.
 //   - "none"      → no auto placement; manual `CacheHint`s still flow.
 //   - object form → exactly what the caller asked for.
-const resolve = (policy: CachePolicy | undefined): CachePolicyObject => {
-  if (policy === undefined || policy === "auto") return AUTO
+// Redrob's Console turns OpenAI Chat `cache_control` into Bedrock cache points (see the redrob
+// lowering in protocols/openai-chat.ts). Its "auto" marks the NEWEST message instead of the latest
+// user message: a hand-off is one user turn followed by many tool round-trips, so a fixed user
+// breakpoint stops the cached prefix at the first request. Each request's newest-message breakpoint
+// writes a prefix the next request reads (the provider looks back from its own breakpoint).
+const REDROB_AUTO: CachePolicyObject = { tools: true, system: true, messages: { tail: 1 } }
+
+const isRedrobChat = (request: LLMRequest) =>
+  request.model.route.id === "openai-compatible-chat" && request.model.provider === "redrob"
+
+const resolve = (policy: CachePolicy | undefined, redrob = false): CachePolicyObject => {
+  if (policy === undefined || policy === "auto") return redrob ? REDROB_AUTO : AUTO
   if (policy === "none") return NONE
   return policy
 }
@@ -97,8 +107,9 @@ const markMessages = (
 }
 
 export const applyCachePolicy = (request: LLMRequest): LLMRequest => {
-  if (!RESPECTS_INLINE_HINTS.has(request.model.route.id)) return request
-  const policy = resolve(request.cache)
+  const redrob = isRedrobChat(request)
+  if (!redrob && !RESPECTS_INLINE_HINTS.has(request.model.route.id)) return request
+  const policy = resolve(request.cache, redrob)
   if (!policy.tools && !policy.system && !policy.messages) return request
 
   const hint = makeHint(policy.ttlSeconds)
