@@ -43,10 +43,11 @@ const WIN_NUL = /^[012]?>nul$/i
 
 /**
  * Never read-only on win32: `'` (literal in cmd, so it hides `&` from this parser), `( ) { } @` (PowerShell runs
- * code in subexpressions, script blocks and `@(...)`), `^` (cmd escape), and `\` before a quote, operator, `$` or
- * space (an escape in Git Bash, a plain character in cmd).
+ * code in subexpressions, script blocks and `@(...)`), `^` and `%` (cmd escape and variable expansion), typographic
+ * quotes (PowerShell string delimiters), and `\` before a quote, operator, `$` or space (an escape in Git Bash,
+ * a plain character in cmd).
  */
-const WIN_UNSAFE = /['(){}@^]|\\[\s"&|;<>$]/
+const WIN_UNSAFE = /['(){}@^%\u2018-\u201E]|\\[\s"&|;<>$]/
 
 /** Variables a `set` must not change on win32: they pick the programs or config a later reader runs. */
 const WIN_RISKY_ENV = /^(path|pathext|comspec|home|userprofile|xdg_.*|git_.*|ripgrep_.*|.*pager.*|.*editor.*)$/i

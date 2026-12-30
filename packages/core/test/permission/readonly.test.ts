@@ -79,6 +79,8 @@ describe("read-only commands by platform", () => {
       "echo (Remove-Item x)",
       "echo $(Remove-Item x)",
       "echo @(Remove-Item x)",
+      'echo %OS:Q="% & mkdir pwned-dir & rem "',
+      'echo "x\u201C ; mkdir pwned-ps ; echo \u201C"',
       "Get-ChildItem | Remove-Item",
     ])
       expect(win(command)).toBe(false)
