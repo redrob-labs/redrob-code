@@ -1,0 +1,830 @@
+/**
+ * Executor runs on this PC (SPEC-P1-P5 v4, section 6.3). The Chat API owns the run; the relay wakes
+ * one connection with `desk.run` (a single-use nonce), and this machine claims the run (E5), makes a
+ * run folder, imports the request's files (E6), runs the skill in a new session under the card's
+ * one grant, beats every 30 s (E7), uploads the session's announced files (E8) and finishes (E9).
+ *
+ * Built like `HiveRunner` (hive.ts), with its own journal `~/.redrob/desk/executor.json`: the entry
+ * is written before the claim and the run secret before any other call. What is left there when the
+ * engine starts again is interrupted (when a session was going) and then finished as failed, never
+ * run a second time; a finish the server did not get is sent again each tick.
+ */
+import { createHash, randomBytes } from "node:crypto"
+import { lstat, mkdir, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
+import path from "node:path"
+import { Global } from "@redrob-code/core/global"
+import { InstallationVersion } from "@redrob-code/core/installation/version"
+import { MobileProfile } from "@redrob-code/core/permission/mobile"
+import { RunScope } from "@redrob-code/core/permission/run-scope"
+import { ChatError } from "./auth"
+import type { DaemonApi } from "./daemon"
+import {
+  BEAT_INTERVAL_MS,
+  EXECUTOR_JOURNAL,
+  IMPORT_EXTENSIONS,
+  IMPORT_LIMITS,
+  INTERRUPTED_TEXT,
+  INTERRUPT_WAIT_MS,
+  MAX_RESULT_FILES,
+  RUN_CAPABILITY,
+  SESSION_METADATA_KEY,
+  STOPPED_ANSWERING_TEXT,
+  type ClaimResult,
+  type DeskRunPayload,
+  type ExecutorAuth,
+  type ExecutorChatApi,
+  type ExecutorJournalEntry,
+  type FinishRequest,
+  type RunInput,
+  type SessionRunMetadata,
+} from "./executor-contract"
+import type { Attachment } from "./forward"
+import { EVERY_MS, NO_ANSWER, READ_ONLY, outcome } from "./hive"
+import type { Logger } from "./relay"
+import { documentsDir, makeRunFolder, runRoot } from "./run-root"
+import { deskHome, machine, type Machine } from "./settings"
+
+/** The first leftover pass after the runner starts. */
+const FIRST_MS = 5_000
+/** How often a running session is looked at. */
+const POLL_MS = 2_000
+/** Inactive this many looks in a row with no finished answer (the turn never started): failed. */
+const SETTLE_TRIES = 30
+/** redrob-chat finish limits (spec E9). */
+const TEXT_MAX = 400_000
+const ERROR_MAX = 2_000
+const OMITTED_MAX = 50
+
+export type ExecutorDaemon = Pick<DaemonApi, "raw">
+export type Fetch = (url: string, init: RequestInit) => Promise<Response>
+
+/** A verified package install (redrob skill/discovery.ts archive path). */
+export type InstalledPackage = {
+  /** Canonical package root. */
+  readonly root: string
+  /** Bare 64-hex archive digest from `.redrob-digest`. */
+  readonly digest: string
+  readonly version: string
+  /** Manifest files: normalized package-relative path to SHA-256 hex. */
+  readonly files: ReadonlyMap<string, string>
+}
+
+export type ExecutorOptions = {
+  readonly pollMs?: number
+  readonly beatMs?: number
+  readonly interruptWaitMs?: number
+  /** The files a session announced (`Forwarder.attachmentsOf`). */
+  readonly attachments?: (sessionId: string) => readonly Attachment[]
+  /** The installed package of a skill; default reads the skill cache. */
+  readonly installed?: (skill: string) => Promise<InstalledPackage | undefined>
+  /** The folder holding run folders; default `run_root()`. */
+  readonly runRoot?: () => Promise<string>
+  readonly fetch?: Fetch
+  /**
+   * The E6 preload (core `skill/activation.ts`). shortcut: it runs in the engine's Effect runtime,
+   * which the desk cannot reach over the daemon API; unwired, the model loads the skill itself.
+   */
+  readonly preload?: (sessionId: string, skill: string) => Promise<void>
+  /**
+   * Writes a local line into the session as a synthetic event. shortcut: no daemon route publishes
+   * one; unwired, the line goes to the desk log and the sweep (U9) closes the Chat message.
+   */
+  readonly note?: (sessionId: string, text: string) => Promise<void>
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
+
+// -- journal ---------------------------------------------------------------------------------------
+
+/** Runs this process is working on (module state: the relay and its runner are made again on sign-in). */
+const active = new Set<string>()
+
+export function executorPath(): string {
+  return path.join(deskHome(), ".redrob", "desk", EXECUTOR_JOURNAL)
+}
+
+async function readEntries(): Promise<Record<string, ExecutorJournalEntry>> {
+  try {
+    const value = JSON.parse(await readFile(executorPath(), "utf8")) as { runs?: unknown }
+    return typeof value.runs === "object" && value.runs !== null
+      ? (value.runs as Record<string, ExecutorJournalEntry>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+let writing: Promise<unknown> = Promise.resolve()
+
+/** Serialized read-change-replace of the whole file (as hive.ts). */
+function updateEntries(change: (runs: Record<string, ExecutorJournalEntry>) => void): Promise<void> {
+  const run = writing.then(async () => {
+    const runs = await readEntries()
+    change(runs)
+    const file = executorPath()
+    await mkdir(path.dirname(file), { recursive: true })
+    const temp = `${file}.${process.pid}.tmp`
+    await writeFile(temp, JSON.stringify({ runs }, null, 2) + "\n", "utf8")
+    await rename(temp, file)
+  })
+  writing = run.catch(() => undefined)
+  return run
+}
+
+const setEntry = (id: string, entry: ExecutorJournalEntry) => updateEntries((runs) => void (runs[id] = entry))
+const patchEntry = (id: string, patch: Partial<ExecutorJournalEntry>) =>
+  updateEntries((runs) => {
+    const entry = runs[id]
+    if (entry) runs[id] = { ...entry, ...patch }
+  })
+const dropEntry = (id: string) => updateEntries((runs) => void delete runs[id])
+
+/** The server will never take this call for the run (gone, stopped, another machine, key refused). */
+const settled = (error: unknown) =>
+  error instanceof ChatError && (error.status === 401 || error.status === 404 || error.status === 409)
+
+// -- installed package -----------------------------------------------------------------------------
+
+/** PURE. A package-relative path as the run scope keys it: NFC, `/`, case-folded on Windows. */
+export function scopeKey(file: string, platform: NodeJS.Platform = process.platform): string {
+  const value = file.normalize("NFC").replaceAll("\\", "/")
+  return platform === "win32" ? value.toLowerCase() : value
+}
+
+const bareHex = (value: unknown) => {
+  const raw =
+    typeof value === "string"
+      ? value
+          .trim()
+          .replace(/^sha256:/, "")
+          .toLowerCase()
+      : ""
+  return /^[0-9a-f]{64}$/.test(raw) ? raw : undefined
+}
+
+/** The verified install of `skill` in the skill cache, or undefined when there is none. */
+export async function installedPackage(
+  skill: string,
+  cache = path.join(Global.Path.cache, "skills"),
+): Promise<InstalledPackage | undefined> {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(skill) || skill.includes("..")) return undefined
+  const root = await realpath(path.join(cache, skill)).catch(() => undefined)
+  if (!root) return undefined
+  const text = (name: string) => readFile(path.join(root, name), "utf8").catch(() => undefined)
+  const [digest, version, manifest] = await Promise.all([
+    text(".redrob-digest"),
+    text(".redrob-version"),
+    text(".redrob-package.json"),
+  ])
+  const bare = bareHex(digest)
+  if (!bare || !version?.trim() || !manifest) return undefined
+  let listed: unknown
+  try {
+    listed = (JSON.parse(manifest) as { files?: unknown }).files
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(listed)) return undefined
+  const files = new Map<string, string>()
+  for (const item of listed as { path?: unknown; sha256?: unknown }[]) {
+    const hash = bareHex(item?.sha256)
+    if (typeof item?.path !== "string" || !hash) return undefined
+    files.set(scopeKey(item.path), hash)
+  }
+  return { root, digest: bare, version: version.trim(), files }
+}
+
+// -- context import (spec 6.3 step 5) --------------------------------------------------------------
+
+/** The import caps, widened from the contract constants so a test can lower them. */
+export type ImportLimits = { readonly [K in keyof typeof IMPORT_LIMITS]: number }
+
+export class ImportError extends Error {}
+
+const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+/** PURE. A safe file name for `assets/`; `taken` holds the lower-cased names already used. */
+export function safeName(name: string, taken: Set<string>, max: number = IMPORT_LIMITS.maxNameLength): string {
+  let clean = name
+    .normalize("NFC")
+    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, "")
+    .replace(/[. ]+$/, "")
+    .trim()
+  if (!clean || clean.startsWith(".")) clean = `file${clean}`
+  const dot = clean.lastIndexOf(".")
+  let stem = dot > 0 ? clean.slice(0, dot) : clean
+  const ext = dot > 0 ? clean.slice(dot) : ""
+  if (RESERVED.test(stem.split(".")[0] ?? "")) stem = `_${stem}`
+  const fit = (s: string, suffix: string) => s.slice(0, Math.max(1, max - ext.length - suffix.length)) + suffix + ext
+  let candidate = fit(stem, "")
+  for (let n = 2; taken.has(candidate.toLowerCase()); n++) candidate = fit(stem, ` (${n})`)
+  taken.add(candidate.toLowerCase())
+  return candidate
+}
+
+/** What a file's first bytes say it is, for the formats we know. */
+function sniff(head: Uint8Array): string | undefined {
+  const starts = (...bytes: number[]) => bytes.every((b, i) => head[i] === b)
+  const ascii = (at: number, text: string) => [...text].every((c, i) => head[at + i] === c.charCodeAt(0))
+  if (ascii(0, "%PDF-")) return "pdf"
+  if (starts(0x50, 0x4b, 0x03, 0x04)) return "zip"
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png"
+  if (starts(0xff, 0xd8, 0xff)) return "jpeg"
+  if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return "gif"
+  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "webp"
+  return undefined
+}
+
+const MAGIC: Readonly<Record<string, string>> = {
+  pdf: "pdf",
+  docx: "zip",
+  xlsx: "zip",
+  pptx: "zip",
+  hwpx: "zip",
+  png: "png",
+  jpg: "jpeg",
+  jpeg: "jpeg",
+  gif: "gif",
+  webp: "webp",
+}
+
+const same = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b)
+
+/** A real folder that resolves to itself: not a link, junction or reparse point. */
+async function isOwnFolder(dir: string): Promise<boolean> {
+  const info = await lstat(dir).catch(() => undefined)
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) return false
+  const real = await realpath(dir).catch(() => undefined)
+  return real !== undefined && same(path.resolve(real), path.resolve(dir))
+}
+
+/** Before each open and rename: the run folder and `assets` are still themselves and `target` is inside. */
+async function checkFolders(folder: string, assets: string, target: string): Promise<void> {
+  if (!(await isOwnFolder(folder)) || !(await isOwnFolder(assets))) throw new ImportError("the run folder changed")
+  if (!same(path.dirname(assets), folder) || !same(path.dirname(target), assets))
+    throw new ImportError("the run folder changed")
+}
+
+async function fileHash(file: string): Promise<string> {
+  return sha256(await readFile(file))
+}
+
+/** One read of `reader`, or an abort after `idleMs` with nothing. */
+function readWithin<T>(read: Promise<T>, idleMs: number, abort: () => void): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const idle = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      abort()
+      reject(new ImportError("the download stalled"))
+    }, idleMs)
+  })
+  return Promise.race([read, idle]).finally(() => clearTimeout(timer))
+}
+
+export type ImportResult = {
+  readonly imported: string[]
+  readonly failed: { readonly name: string; readonly reason: string }[]
+}
+
+/**
+ * Streams each input into `assets/` with the caps of `IMPORT_LIMITS`: a temp file made exclusively,
+ * aborted past 25 MB per file or 100 MB per run, sizes and magic bytes checked, the folders re-checked
+ * before each open and rename, partial files removed. A retry that finds the same name with the same
+ * size and SHA-256 keeps it.
+ */
+export async function importInputs(input: {
+  readonly inputs: readonly RunInput[]
+  readonly folder: string
+  readonly assets: string
+  readonly url: (attachmentId: string) => Promise<string>
+  readonly fetch?: Fetch
+  readonly limits?: ImportLimits
+  /** Test seam: runs after a file is written and closed, before the rename-time check. */
+  readonly beforeRename?: () => Promise<void>
+}): Promise<ImportResult> {
+  const limits = input.limits ?? IMPORT_LIMITS
+  const fetchImpl = input.fetch ?? ((url, init) => fetch(url, init))
+  const taken = new Set<string>()
+  const result: ImportResult = { imported: [], failed: [] }
+  let runBytes = 0
+  for (const [index, item] of input.inputs.entries()) {
+    const name = safeName(String(item.name ?? ""), taken, limits.maxNameLength)
+    if (index >= limits.maxFiles) {
+      result.failed.push({ name, reason: `more than ${limits.maxFiles} files` })
+      continue
+    }
+    const temp = path.join(input.assets, `.${randomBytes(6).toString("hex")}.part`)
+    try {
+      const ext = (name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : "").toLowerCase()
+      if (!IMPORT_EXTENSIONS.includes(ext)) throw new ImportError("this file type is not imported")
+      if (!(item.size >= 0) || item.size > limits.maxFileBytes) throw new ImportError("over 25 MB")
+      if (runBytes + item.size > limits.maxRunBytes) throw new ImportError("the run's files are over 100 MB")
+      const got = await download(fetchImpl, await input.url(item.id), temp, input, item.size, limits, () => runBytes)
+      runBytes += got.size
+      const expected = MAGIC[ext]
+      const kind = sniff(got.head)
+      if (expected ? kind !== expected : kind !== undefined) throw new ImportError("the file is not what its name says")
+      const target = path.join(input.assets, name)
+      await input.beforeRename?.()
+      await checkFolders(input.folder, input.assets, target)
+      const existing = await lstat(target).catch(() => undefined)
+      if (existing) {
+        // A retry: the same name, size and SHA-256 is this file, imported before.
+        if (!existing.isFile() || existing.size !== got.size || (await fileHash(target)) !== got.hash)
+          throw new ImportError("a different file with this name is already there")
+        await rm(temp, { force: true })
+      } else await rename(temp, target)
+      result.imported.push(name)
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined)
+      result.failed.push({ name, reason: error instanceof ImportError ? error.message : "the download failed" })
+    }
+  }
+  return result
+}
+
+async function download(
+  fetchImpl: Fetch,
+  url: string,
+  temp: string,
+  where: { readonly folder: string; readonly assets: string },
+  declared: number,
+  limits: ImportLimits,
+  runSoFar: () => number,
+): Promise<{ size: number; hash: string; head: Uint8Array }> {
+  const controller = new AbortController()
+  const connect = setTimeout(() => controller.abort(), limits.connectTimeoutMs)
+  let response: Response
+  try {
+    response = await fetchImpl(url, { signal: controller.signal, redirect: "follow" })
+  } catch {
+    throw new ImportError(controller.signal.aborted ? "the download did not start" : "the download failed")
+  } finally {
+    clearTimeout(connect)
+  }
+  if (!response.ok || !response.body) throw new ImportError(`the download failed (${response.status})`)
+  const length = response.headers.get("content-length")
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > limits.maxFileBytes)) {
+    controller.abort()
+    throw new ImportError("over 25 MB")
+  }
+  await checkFolders(where.folder, where.assets, temp)
+  const file = await open(temp, "wx")
+  const hash = createHash("sha256")
+  const head = new Uint8Array(16)
+  let size = 0
+  try {
+    const reader = response.body.getReader()
+    for (;;) {
+      const { done, value } = await readWithin(reader.read(), limits.idleReadTimeoutMs, () => controller.abort())
+      if (done) break
+      if (size < head.length) head.set(value.subarray(0, head.length - size), size)
+      size += value.byteLength
+      // The header is optional and can lie: the body itself is capped.
+      if (size > limits.maxFileBytes || size > declared) {
+        controller.abort()
+        throw new ImportError(size > limits.maxFileBytes ? "over 25 MB" : "bigger than it said")
+      }
+      if (runSoFar() + size > limits.maxRunBytes) {
+        controller.abort()
+        throw new ImportError("the run's files are over 100 MB")
+      }
+      hash.update(value)
+      await file.write(value)
+    }
+  } finally {
+    await file.close()
+  }
+  if (size !== declared) throw new ImportError("smaller than it said")
+  return { size, hash: hash.digest("hex"), head: head.subarray(0, Math.min(size, head.length)) }
+}
+
+// -- runner ----------------------------------------------------------------------------------------
+
+type Ending = "cancelled" | "machine" | "unauthorized"
+
+type Running = {
+  auth: ExecutorAuth
+  seq: number
+  sessionId?: string
+  folderName?: string
+  ending?: Ending
+  /** The beat in flight, if any. */
+  beating?: Promise<void>
+  timer?: ReturnType<typeof setInterval>
+}
+
+type Result = Omit<FinishRequest, "completionVersion">
+
+const finalStatus = (status: string) => ["completed", "failed", "cancelled", "expired"].includes(status)
+
+export class ExecutorRunner {
+  private timers: ReturnType<typeof setTimeout>[] = []
+  private ticking = false
+  /** Runs started by this runner, for tests and shutdown. */
+  readonly running = new Set<Promise<void>>()
+  private readonly pollMs: number
+  private readonly beatMs: number
+  private readonly interruptWaitMs: number
+  private readonly installed: (skill: string) => Promise<InstalledPackage | undefined>
+
+  constructor(
+    private readonly chat: ExecutorChatApi,
+    private readonly daemon: ExecutorDaemon,
+    private readonly log: Logger,
+    private readonly options: ExecutorOptions = {},
+  ) {
+    this.pollMs = options.pollMs ?? POLL_MS
+    this.beatMs = options.beatMs ?? BEAT_INTERVAL_MS
+    this.interruptWaitMs = options.interruptWaitMs ?? INTERRUPT_WAIT_MS
+    this.installed = options.installed ?? ((skill) => installedPackage(skill))
+  }
+
+  start(): void {
+    if (this.timers.length) return
+    this.timers.push(
+      setTimeout(() => void this.tick(), FIRST_MS),
+      setInterval(() => void this.tick(), EVERY_MS),
+    )
+    for (const timer of this.timers) timer.unref?.()
+  }
+
+  /** No new leftover passes. A run already going finishes and reports. */
+  stop(): void {
+    for (const timer of this.timers) clearTimeout(timer)
+    this.timers = []
+  }
+
+  /** One pass over the journal: recover leftovers and resend finishes the server did not take. */
+  async tick(): Promise<void> {
+    if (this.ticking) return
+    this.ticking = true
+    try {
+      const self = await machine()
+      for (const [id, entry] of Object.entries(await readEntries())) {
+        if (active.has(id)) continue
+        await this.recover(id, entry, self.id).catch((error) =>
+          this.log.warn(`executor: run ${id} recovery failed, will retry: ${message(error)}`),
+        )
+      }
+    } catch (error) {
+      this.log.warn(`executor: ${message(error)}`)
+    } finally {
+      this.ticking = false
+    }
+  }
+
+  /**
+   * A run this process did not start (the engine restarted mid-run). A live session is interrupted
+   * and confirmed stopped before the run is failed; until then the entry stays and is tried again.
+   */
+  private async recover(id: string, entry: ExecutorJournalEntry, machineId: string): Promise<void> {
+    // No key: no call can reach the run. The lease lapses and the sweep (U9) fails it.
+    if (!entry.secret) return dropEntry(id)
+    const auth: ExecutorAuth = {
+      runId: id,
+      secret: entry.secret,
+      machineId,
+      version: entry.version,
+      packageDigest: entry.digest,
+    }
+    if (entry.finish) return void (await this.report(auth, entry.finish))
+    if (entry.sessionId && !entry.interrupted) {
+      if (!(await this.interrupt(entry.sessionId))) {
+        this.log.warn(`executor: run ${id} session ${entry.sessionId} did not stop yet`)
+        return
+      }
+      await patchEntry(id, { interrupted: true })
+    }
+    await this.report(auth, { completionVersion: 1, status: "failed", error: INTERRUPTED_TEXT })
+  }
+
+  /** A `desk.run` wake (relay sender only, checked by the caller): claim the run and start it. */
+  async wake(wake: DeskRunPayload): Promise<void> {
+    const id = wake.runId
+    if (active.has(id) || (await readEntries())[id]) return
+    const installed = await this.installed(wake.skill)
+    if (installed?.digest !== wake.digest) {
+      // The nonce window is short; U2r re-issues once the package is here.
+      this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here; wake dropped`)
+      return
+    }
+    const self = await machine()
+    active.add(id)
+    let claim: ClaimResult
+    try {
+      await setEntry(id, { at: Date.now(), version: 0, digest: installed.digest })
+      claim = await this.chat.executorClaim(id, {
+        nonce: wake.nonce,
+        machineId: self.id,
+        packageDigest: installed.digest,
+        engineVersion: InstallationVersion.slice(0, 40),
+        caps: [RUN_CAPABILITY],
+      })
+      if (!claim.executorSecret) throw new ChatError(409, "claim answered without a run key")
+      // The key first: every later call needs it, and a restart must be able to finish the run.
+      await setEntry(id, {
+        at: Date.now(),
+        version: claim.version,
+        digest: claim.packageDigest,
+        secret: claim.executorSecret,
+      })
+    } catch (error) {
+      active.delete(id)
+      if (settled(error)) await dropEntry(id).catch(() => undefined)
+      this.log.warn(`executor: claim of ${id} failed: ${message(error)}`)
+      return
+    }
+    this.log.info(`executor: running ${id}`)
+    const auth: ExecutorAuth = {
+      runId: id,
+      secret: claim.executorSecret,
+      machineId: self.id,
+      version: claim.version,
+      packageDigest: claim.packageDigest,
+    }
+    const going = this.run(claim, auth, self).finally(() => {
+      active.delete(id)
+      this.running.delete(going)
+    })
+    this.running.add(going)
+  }
+
+  private async run(claim: ClaimResult, auth: ExecutorAuth, self: Machine): Promise<void> {
+    const state: Running = { auth, seq: 0 }
+    let result: Result | undefined
+    try {
+      result = self.access === "read_only" ? { status: "failed", error: READ_ONLY } : await this.execute(claim, state)
+    } catch (error) {
+      result = state.ending ? await this.stopped(state) : { status: "failed", error: message(error) }
+    } finally {
+      if (state.timer) clearInterval(state.timer)
+    }
+    if (!result) {
+      await dropEntry(claim.id)
+      this.log.info(`executor: run ${claim.id} stopped (${state.ending})`)
+      return
+    }
+    await this.report(state.auth, { completionVersion: 1, ...result })
+    this.log.info(`executor: run ${claim.id} ${result.status}`)
+  }
+
+  private async execute(claim: ClaimResult, state: Running): Promise<Result | undefined> {
+    const root = await (this.options.runRoot ?? (async () => runRoot(await documentsDir())))()
+    const { folder, assets } = await makeRunFolder(claim.id, root)
+    state.folderName = path.basename(folder)
+    const inputs = await importInputs({
+      inputs: claim.attachments,
+      folder,
+      assets,
+      url: async (attachmentId) => (await this.chat.executorInputUrl(state.auth, attachmentId)).url,
+      fetch: this.options.fetch,
+    })
+    if (state.ending) return this.stopped(state)
+
+    const metadata: SessionRunMetadata = {
+      runId: claim.id,
+      skill: claim.skill.name,
+      ...(claim.effort ? { effort: claim.effort } : {}),
+    }
+    // The v1 create takes metadata (session/session.ts CreateInput); the v2 one takes only a location.
+    const created = await this.daemon.raw("POST", `/session?directory=${encodeURIComponent(folder)}`, {
+      metadata: { [SESSION_METADATA_KEY]: metadata },
+    })
+    const body = created.body as { id?: unknown; data?: { id?: unknown } } | undefined
+    const sessionId = typeof body?.id === "string" ? body.id : body?.data?.id
+    if (created.status >= 300 || typeof sessionId !== "string")
+      throw new Error(`could not start a session on this computer (${created.status})`)
+    state.sessionId = sessionId
+    await patchEntry(claim.id, { sessionId })
+    // Nobody is at the screen: edits inside the run folder run; the card's grant covers the package.
+    MobileProfile.mark(sessionId, "edits")
+    if (!MobileProfile.grant(sessionId, folder)) this.log.warn(`executor: could not grant ${folder}`)
+    if (claim.grantAccepted) await this.scope(sessionId, claim)
+
+    await this.beat(state)
+    if (state.ending) return this.stopped(state)
+    state.timer = setInterval(() => void this.beat(state), this.beatMs)
+    state.timer.unref?.()
+
+    await this.options
+      .preload?.(sessionId, claim.skill.name)
+      .catch((error) => this.log.warn(`executor: preload of ${claim.skill.name} failed: ${message(error)}`))
+    const sent = await this.daemon.raw("POST", `/api/session/${sessionId}/prompt`, {
+      prompt: { text: prompt(claim, folder, inputs) },
+    })
+    if (sent.status >= 300) throw new Error(`could not send the prompt (${sent.status})`)
+
+    const out = await this.follow(state)
+    if (state.ending || !out) return this.stopped(state)
+    clearInterval(state.timer)
+    state.timer = undefined
+    await this.beat(state, "finishing")
+    if (state.ending) return this.stopped(state)
+    const uploads = await this.upload(state)
+    if (state.ending) return this.stopped(state)
+    return {
+      status: out.status,
+      ...(out.text ? { text: out.text.slice(0, TEXT_MAX) } : {}),
+      ...(out.error ? { error: out.error.slice(0, ERROR_MAX) } : {}),
+      ...uploads,
+    }
+  }
+
+  /** The card's grant as the session's run scope, only when the installed package is the approved one. */
+  private async scope(sessionId: string, claim: ClaimResult): Promise<void> {
+    const pkg = await this.installed(claim.skill.name)
+    if (!pkg || pkg.digest !== claim.packageDigest || !claim.skill.entry) {
+      this.log.warn(`executor: ${claim.skill.name} here is not the approved package; its scripts will ask`)
+      return
+    }
+    try {
+      RunScope.set({
+        sessionId,
+        skill: claim.skill.name,
+        version: pkg.version,
+        digest: pkg.digest,
+        root: pkg.root,
+        entries: new Set([scopeKey(claim.skill.entry)]),
+        files: pkg.files,
+      })
+    } catch (error) {
+      // Without a scope every package script asks, as today.
+      this.log.warn(`executor: run scope not set: ${message(error)}`)
+    }
+  }
+
+  /** Follows the turn to its end, or until a beat asks the run to stop (undefined then). */
+  private async follow(
+    state: Running,
+  ): Promise<{ status: "done" | "failed"; text?: string; error?: string } | undefined> {
+    const sessionId = state.sessionId!
+    let idle = 0
+    while (idle < SETTLE_TRIES) {
+      await Bun.sleep(this.pollMs)
+      if (state.ending) return undefined
+      const now = await this.daemon.raw("GET", "/api/session/active")
+      if ((now.body as { data?: Record<string, unknown> } | undefined)?.data?.[sessionId] !== undefined) {
+        idle = 0
+        continue
+      }
+      const context = await this.daemon.raw("GET", `/api/session/${sessionId}/context`)
+      const out = outcome((context.body as { data?: unknown } | undefined)?.data)
+      if (out) return out
+      idle += 1
+    }
+    return { status: "failed", error: NO_ANSWER }
+  }
+
+  /** E7. Applies what the answer says: cancel, moved version, another machine, refused key. */
+  private async beat(state: Running, stage = "working"): Promise<void> {
+    // A timer beat still in flight is skipped over; the `finishing` beat waits for it instead.
+    if (state.beating && stage === "finishing") await state.beating
+    if (state.beating || state.ending) return
+    const done = this.send(state, stage)
+    state.beating = done
+    await done
+  }
+
+  private async send(state: Running, stage: string): Promise<void> {
+    try {
+      const beat = await this.chat.executorProgress(state.auth, {
+        seq: ++state.seq,
+        stage,
+        ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        ...(state.folderName ? { folderName: state.folderName } : {}),
+      })
+      state.auth = { ...state.auth, version: beat.version }
+      if (beat.cancelRequested || finalStatus(beat.status)) state.ending = "cancelled"
+    } catch (error) {
+      this.conflict(state, error)
+    } finally {
+      state.beating = undefined
+    }
+  }
+
+  /** How an executor-route failure ends the run; other errors (offline) leave it going. */
+  private conflict(state: Running, error: unknown): void {
+    if (!(error instanceof ChatError)) return void this.log.warn(`executor: beat failed: ${message(error)}`)
+    if (error.status === 401) state.ending = "unauthorized"
+    else if (error.status === 404) state.ending = "machine"
+    else if (error.status === 409 && error.conflict?.code === "moved" && typeof error.conflict.version === "number")
+      state.auth = { ...state.auth, version: error.conflict.version }
+    else if (error.status === 409 && error.conflict?.code === "machine") state.ending = "machine"
+    else if (error.status === 409) state.ending = "cancelled"
+    else this.log.warn(`executor: beat failed: ${message(error)}`)
+  }
+
+  /** The run was told to stop: interrupt the session, then cancel (a finish) or just stop (none). */
+  private async stopped(state: Running): Promise<Result | undefined> {
+    if (state.timer) clearInterval(state.timer)
+    state.timer = undefined
+    if (state.sessionId) await this.interrupt(state.sessionId).catch(() => false)
+    if (state.ending === "cancelled") return { status: "cancelled" }
+    if (state.ending === "unauthorized") {
+      if (state.sessionId && this.options.note)
+        await this.options.note(state.sessionId, STOPPED_ANSWERING_TEXT).catch(() => undefined)
+      else this.log.warn(`executor: ${STOPPED_ANSWERING_TEXT}`)
+    }
+    return undefined
+  }
+
+  /** E8 for the session's announced files: at most 12, each once; the rest are listed as omitted. */
+  private async upload(state: Running): Promise<Pick<FinishRequest, "files" | "omitted">> {
+    const files: string[] = []
+    const omitted: { name: string; reason: string }[] = []
+    const announced = this.options.attachments?.(state.sessionId!) ?? []
+    for (const [index, attachment] of announced.entries()) {
+      if (state.ending) break
+      if (index >= MAX_RESULT_FILES) {
+        omitted.push({ name: attachment.name, reason: `over the ${MAX_RESULT_FILES}-file limit` })
+        continue
+      }
+      try {
+        const bytes = new Uint8Array(await readFile(attachment.path))
+        const uploaded = await this.chat.executorUpload(state.auth, {
+          name: attachment.name,
+          bytes,
+          engineAttachmentId: attachment.id,
+        })
+        state.auth = { ...state.auth, version: uploaded.version }
+        files.push(uploaded.attachmentId)
+      } catch (error) {
+        if (error instanceof ChatError && error.status === 409) {
+          this.conflict(state, error)
+          if (!state.ending) {
+            omitted.push({ name: attachment.name, reason: "the run moved on; try again" })
+            continue
+          }
+          break
+        }
+        if (error instanceof ChatError && error.status === 401) {
+          state.ending = "unauthorized"
+          break
+        }
+        const reason =
+          error instanceof ChatError && error.status === 413
+            ? "too large for this run"
+            : error instanceof ChatError && error.status === 400
+              ? "looks like it holds a secret"
+              : "the upload failed"
+        omitted.push({ name: attachment.name, reason })
+      }
+    }
+    return {
+      ...(files.length ? { files } : {}),
+      ...(omitted.length ? { omitted: omitted.slice(0, OMITTED_MAX) } : {}),
+    }
+  }
+
+  /** E9, kept in the journal until acknowledged. A `moved` answer is retried once with its version. */
+  private async report(auth: ExecutorAuth, finish: FinishRequest): Promise<boolean> {
+    let current = auth
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.chat.executorFinish(current, finish)
+        break
+      } catch (error) {
+        const moved =
+          error instanceof ChatError && error.conflict?.code === "moved" ? error.conflict.version : undefined
+        if (attempt === 0 && typeof moved === "number") {
+          current = { ...current, version: moved }
+          continue
+        }
+        if (settled(error)) break
+        await patchEntry(auth.runId, { version: current.version, finish })
+        this.log.warn(`executor: finishing run ${auth.runId} failed, will retry: ${message(error)}`)
+        return false
+      }
+    }
+    await dropEntry(auth.runId)
+    return true
+  }
+
+  /** Interrupts a session and waits (at most `interruptWaitMs`) until it is no longer active. */
+  private async interrupt(sessionId: string): Promise<boolean> {
+    const sent = await this.daemon.raw("POST", `/api/session/${sessionId}/interrupt`).catch(() => undefined)
+    if (!sent) return false
+    if (sent.status === 404) return true
+    if (sent.status >= 300) return false
+    const until = Date.now() + this.interruptWaitMs
+    for (;;) {
+      const now = await this.daemon.raw("GET", "/api/session/active").catch(() => undefined)
+      const data = (now?.body as { data?: Record<string, unknown> } | undefined)?.data
+      if (now && now.status < 300 && data?.[sessionId] === undefined) return true
+      if (Date.now() >= until) return false
+      await Bun.sleep(Math.min(this.pollMs, 1_000))
+    }
+  }
+}
+
+/** PURE. The run's prompt, from structured fields only. */
+export function prompt(claim: ClaimResult, folder: string, inputs: ImportResult): string {
+  const names = inputs.imported.length ? inputs.imported.join(", ") : "none"
+  const failed = inputs.failed.map((f) => `\nnot imported: ${f.name} (${f.reason})`).join("")
+  return (
+    `Run skill ${claim.skill.name} (${claim.skill.entry ?? "SKILL.md"}) for the request below.\n` +
+    `Run folder: ${folder}\nInputs in assets/: ${names}${failed}\n\nRequest:\n${claim.requestText}`
+  )
+}

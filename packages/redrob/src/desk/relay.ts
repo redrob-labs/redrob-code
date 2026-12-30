@@ -17,10 +17,13 @@ import * as DeskCrypto from "./crypto"
 import { DaemonApi } from "./daemon"
 import { Forwarder, type Link } from "./forward"
 import { HiveRunner } from "./hive"
+import { ExecutorRunner } from "./executor"
+import { DESK_RUN_NAMESPACE, RELAY_SENDER, RUN_CAPABILITY } from "./executor-contract"
 import {
   MACHINE_NAMESPACE,
   decodeAction,
   decodeControl,
+  decodeRun,
   encodeAction,
   encodeControl,
   encodeMachine,
@@ -71,6 +74,8 @@ export class DeskRelay {
   private readonly tools: ToolCatalog
   /** PC schedules: pulls this machine's due firings and runs them (hive.ts). */
   private readonly hive: HiveRunner
+  /** Executor runs: claims a run the relay wakes this connection for and runs it (executor.ts). */
+  private readonly executor: ExecutorRunner
   private readonly peers = new Map<string, Peer>()
   private socket?: WebSocket
   private ticket?: RelayTicket
@@ -106,6 +111,9 @@ export class DeskRelay {
     )
     this.tools = new ToolCatalog(this.api, InstallationVersion)
     this.hive = new HiveRunner(this.chat, this.api, this.log)
+    this.executor = new ExecutorRunner(this.chat, this.api, this.log, {
+      attachments: (sessionId) => this.forwarder.attachmentsOf(sessionId),
+    })
   }
 
   get connected(): boolean {
@@ -117,6 +125,7 @@ export class DeskRelay {
     this.stopped = false
     this.forwarder.start()
     this.hive.start()
+    this.executor.start()
     const refreshTools = () => void this.tools.refresh().catch(() => undefined)
     refreshTools()
     this.timers.push(
@@ -141,6 +150,7 @@ export class DeskRelay {
     this.machineSent = undefined
     this.forwarder.stop()
     this.hive.stop()
+    this.executor.stop()
     this.dropAll()
     this.socket?.close(1000, "stop")
     this.socket = undefined
@@ -268,6 +278,8 @@ export class DeskRelay {
       online: true,
       sessions,
       approvals: this.forwarder.approvals(),
+      caps: [RUN_CAPABILITY],
+      version: InstallationVersion,
     }
   }
 
@@ -301,6 +313,12 @@ export class DeskRelay {
     if (frame.targetId && frame.targetId !== this.ticket?.peerId) return
     if (frame.namespace === "desk.hello") return this.onHello(frame.senderId, frame.payload)
     if (frame.namespace === "desk.msg") return this.onMessage(frame.senderId, frame.payload)
+    // Only the relay itself wakes a run (it refuses `relay` as a client sender); the nonce proves the rest at claim.
+    if (frame.namespace === DESK_RUN_NAMESPACE && frame.senderId === RELAY_SENDER) {
+      const wake = decodeRun(frame.payload)
+      if (wake)
+        void this.executor.wake(wake).catch((error: unknown) => this.log.warn(`run wake failed: ${String(error)}`))
+    }
   }
 
   private async onHello(peerId: string, payload: Uint8Array): Promise<void> {
