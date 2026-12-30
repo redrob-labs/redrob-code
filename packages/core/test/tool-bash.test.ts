@@ -110,6 +110,7 @@ const withTool = <A, E, R>(
   directory: string,
   body: (registry: ToolRegistry.Interface) => Effect.Effect<A, E, R>,
   processLayer: Layer.Layer<AppProcess.Service> = appProcess,
+  filesystemLayer?: Layer.Layer<FSUtil.Service>,
 ) => {
   const activeLocation = Layer.succeed(
     Location.Service,
@@ -127,6 +128,7 @@ const withTool = <A, E, R>(
           [AppProcess.node, processLayer],
           [Config.node, config],
           [ToolOutputStore.node, ToolOutputStore.nodeWithoutConfig],
+          ...(filesystemLayer ? [[FSUtil.node, filesystemLayer] as const] : []),
         ],
       ),
     ),
@@ -345,6 +347,57 @@ describe("BashTool", () => {
                 type: "text",
                 text: expect.stringContaining("Warnings:"),
               })
+            }),
+          ),
+        )
+      },
+      ([active, outside]) =>
+        Effect.promise(() =>
+          Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
+        ),
+    ),
+  )
+
+  it.live("skips advisory scan tokens whose path cannot be resolved", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
+      ([active, outside]) => {
+        reset()
+        result = { ...result, output: Buffer.from("ok\n"), stdout: Buffer.from("ok\n") }
+        // `/d` maps to an empty removable D: on Windows, whose realPath fails with EUNKNOWN and dies.
+        const filesystemLayer = Layer.effect(
+          FSUtil.Service,
+          Effect.gen(function* () {
+            const filesystem = yield* FSUtil.Service
+            return FSUtil.Service.of({
+              ...filesystem,
+              resolve: (target) =>
+                target === "/d" || path.basename(target) === "gone"
+                  ? Effect.die(new Error("EUNKNOWN: realpath D:/"))
+                  : filesystem.resolve(target),
+            })
+          }),
+        ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
+        const target = path.join(outside.path, "secret.txt")
+        // The token resolves but its directory does not: that dirname is skipped too.
+        const orphan = path.join(outside.path, "gone", "file.txt")
+        const command = `cd /d ${active.path} && type ${target} ${orphan} && echo ok`
+        return withTool(
+          active.path,
+          (registry) => settleTool(registry, call({ command })),
+          appProcess,
+          filesystemLayer,
+        ).pipe(
+          Effect.andThen((settled) =>
+            Effect.sync(() => {
+              expect(runs).toMatchObject([{ command }])
+              expect(assertions).toMatchObject([{ action: "bash", resources: [command] }])
+              expect(settled.output?.content[0]).toEqual({ type: "text", text: "ok\n" })
+              const notes = settled.output?.content[1]
+              const text = notes?.type === "text" ? notes.text : ""
+              expect(text).toContain("Warnings:")
+              expect(text).toContain(path.join(realpathSync(outside.path), "*").replaceAll("\\", "/"))
+              expect(text).not.toContain("gone")
             }),
           ),
         )
