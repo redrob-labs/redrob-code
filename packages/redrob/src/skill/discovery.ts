@@ -23,7 +23,7 @@ class IndexSkill extends Schema.Class<IndexSkill>("IndexSkill")({
   name: Schema.String,
   files: Schema.Array(Schema.String),
   version: Schema.optional(Schema.String),
-  package: Schema.optional(IndexPackage),
+  package: Schema.optional(Schema.Unknown),
 }) {}
 
 class Index extends Schema.Class<Index>("Index")({
@@ -55,8 +55,18 @@ export const activate = Effect.fn("Discovery.activate")(function* (
       yield* fs.rename(staging, root).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
-            if (cached) yield* fs.rename(backup, root).pipe(Effect.ignore)
-            else if (keep && (yield* fs.exists(lkg).pipe(Effect.orDie))) yield* fs.rename(lkg, root).pipe(Effect.ignore)
+            if (cached)
+              yield* fs.rename(backup, root).pipe(
+                Effect.catch((restoreError) =>
+                  Effect.logWarning("could not restore the previous skill install", { root, error: restoreError }),
+                ),
+              )
+            else if (keep && (yield* fs.exists(lkg).pipe(Effect.orDie)))
+              yield* fs.rename(lkg, root).pipe(
+                Effect.catch((restoreError) =>
+                  Effect.logWarning("could not restore last-known-good", { root, error: restoreError }),
+                ),
+              )
             return yield* Effect.fail(error)
           }),
         ),
@@ -95,7 +105,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
     })
 
     const fetchBytes = Effect.fn("Discovery.fetchBytes")(function* (url: string, limit: number) {
-      const res = yield* http.execute(HttpClientRequest.get(url))
+      const res = yield* http.execute(HttpClientRequest.get(url)).pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      )
       const length = res.headers["content-length"]
       const over = () => Effect.fail(new Package.PackageError("compressed-bytes", `${length ?? "stream"} > ${limit}`))
       if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > limit)) return yield* over()
@@ -130,6 +142,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
           : yield* fs.readFileStringSafe(versionFile).pipe(Effect.catch(() => Effect.succeed(undefined)))
 
       if (version === undefined || current === version) {
+        yield* Effect.forEach(
+          [".redrob-digest", ".redrob-package.json", ".redrob-cert.json"],
+          (file) => fs.remove(path.join(root, file), { force: true }).pipe(Effect.ignore),
+          { discard: true },
+        )
         yield* Effect.forEach(
           skill.files,
           (file) => download(new URL(file, `${host}/${skill.name}/`).href, path.join(root, file)),
@@ -240,13 +257,30 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
           Effect.gen(function* () {
             const root = path.join(cache, skill.name)
             const installed = () => fs.existsSafe(path.join(root, "SKILL.md"))
-            if (skill.package === undefined || skill.version === undefined) yield* pullFiles(skill, root, host)
+            const pkg =
+              skill.package === undefined
+                ? undefined
+                : yield* Schema.decodeUnknownEffect(IndexPackage)(skill.package).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("invalid skill package entry; using per-file download", {
+                        skill: skill.name,
+                        error,
+                      }).pipe(Effect.as(undefined)),
+                    ),
+                  )
+            if (pkg === undefined || skill.version === undefined) yield* pullFiles(skill, root, host)
             else {
-              yield* pullPackage(skill, skill.package, skill.version, root, index)
+              yield* pullPackage(skill, pkg, skill.version, root, index)
               const lkg = `${root}.lkg`
               if (!(yield* installed()) && (yield* fs.existsSafe(path.join(lkg, "SKILL.md")))) {
-                yield* fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)
-                yield* fs.rename(lkg, root).pipe(Effect.ignore)
+                yield* fs.remove(root, { recursive: true, force: true }).pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning("could not clear failed skill install before restore", { root, error }),
+                  ),
+                )
+                yield* fs.rename(lkg, root).pipe(
+                  Effect.catch((error) => Effect.logWarning("could not restore last-known-good", { root, error })),
+                )
               }
               if (!(yield* installed())) yield* pullFiles(skill, root, host)
             }

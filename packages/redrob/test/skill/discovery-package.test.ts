@@ -15,6 +15,10 @@ interface Served {
   zip?: Uint8Array
   digest?: string
   record?: Record<string, unknown>
+  packageOverride?: unknown
+  packageUrl?: string
+  recordUrl?: string
+  redirectTarget?: string
   /** HTTP status for the archive download. */
   status?: number
   skill?: string
@@ -75,12 +79,15 @@ beforeAll(async () => {
           version: s.version,
           files: ["SKILL.md", "references/a.md"],
           ...(s.zip && {
-            package: {
-              url: `/skill-packages/${name}/${s.version}/package.zip`,
-              digest: s.digest,
-              bytes: s.zip.length,
-              ...(s.record && { record: `/skill-packages/${name}/${s.version}/record.json` }),
-            },
+            package:
+              s.packageOverride ?? {
+                url: s.packageUrl ?? `/skill-packages/${name}/${s.version}/package.zip`,
+                digest: s.digest,
+                bytes: s.zip.length,
+                ...(s.record && {
+                  record: s.recordUrl ?? `/skill-packages/${name}/${s.version}/record.json`,
+                }),
+              },
           }),
         }))
         return Response.json({ skills })
@@ -90,6 +97,12 @@ beforeAll(async () => {
         if (!s) return new Response("Not Found", { status: 404 })
         bump(hits.file, rest[0])
         return new Response(rest.slice(1).join("/") === "SKILL.md" ? s.skill : `ref ${s.version}`)
+      }
+      if (root === "redirect") {
+        const s = state.get(rest[0])
+        return s?.redirectTarget
+          ? Response.redirect(s.redirectTarget, 302)
+          : new Response("Not Found", { status: 404 })
       }
       if (root === "skill-packages") {
         const s = state.get(rest[0])
@@ -249,6 +262,72 @@ describe("Discovery.pull with packages", () => {
       expect(hits.zip.get("plain")).toBeUndefined()
       expect(hits.file.get("plain")).toBe(2)
       state.delete("plain")
+    }),
+  )
+
+  it.live("keeps valid entries when one package field is malformed", () =>
+    Effect.gen(function* () {
+      publish("plain-beside-bad", "1", "# Plain", { pkg: false })
+      publish("bad-package", "1", "# Fallback")
+      state.get("bad-package")!.packageOverride = { url: "/bad.zip", bytes: "12" }
+      const discovery = yield* Discovery.Service
+      const dirs = yield* discovery.pull(base)
+      expect(dirs).toContain(path.join(cacheDir, "plain-beside-bad"))
+      expect(yield* text(path.join(cacheDir, "bad-package", "SKILL.md"))).toBe("# Fallback")
+      expect(hits.file.get("bad-package")).toBe(2)
+      state.delete("plain-beside-bad")
+      state.delete("bad-package")
+    }),
+  )
+
+  it.live("refuses cross-origin package and record URLs", () =>
+    Effect.gen(function* () {
+      publish("foreign-package", "1", "# Package fallback")
+      state.get("foreign-package")!.packageUrl = "http://127.0.0.1:1/package.zip"
+      publish("foreign-record", "1", "# Record omitted", { record: "match" })
+      state.get("foreign-record")!.recordUrl = "http://127.0.0.1:1/record.json"
+      const discovery = yield* Discovery.Service
+      yield* discovery.pull(base)
+      expect(yield* text(path.join(cacheDir, "foreign-package", "SKILL.md"))).toBe("# Package fallback")
+      expect(hits.file.get("foreign-package")).toBe(2)
+      expect(yield* text(path.join(cacheDir, "foreign-record", "SKILL.md"))).toBe("# Record omitted")
+      expect(yield* exists(path.join(cacheDir, "foreign-record", ".redrob-cert.json"))).toBe(false)
+      state.delete("foreign-package")
+      state.delete("foreign-record")
+    }),
+  )
+
+  it.live("does not follow a package redirect to another origin", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => Bun.serve({ port: 0, fetch: () => new Response("unexpected") })),
+      (target) =>
+        Effect.gen(function* () {
+          publish("redirected-package", "1", "# Redirect fallback")
+          const entry = state.get("redirected-package")!
+          entry.packageUrl = "/redirect/redirected-package"
+          entry.redirectTarget = `http://127.0.0.1:${target.port}/package.zip`
+          const discovery = yield* Discovery.Service
+          yield* discovery.pull(base)
+          expect(yield* text(path.join(cacheDir, "redirected-package", "SKILL.md"))).toBe("# Redirect fallback")
+          expect(hits.file.get("redirected-package")).toBe(2)
+          state.delete("redirected-package")
+        }),
+      (target) => Effect.sync(() => void target.stop()),
+    ),
+  )
+
+  it.live("removes package metadata when the index rolls back to per-file delivery", () =>
+    Effect.gen(function* () {
+      publish("package-rollback", "1", "# Packaged", { record: "match" })
+      const discovery = yield* Discovery.Service
+      yield* discovery.pull(base)
+      publish("package-rollback", "1", "# Packaged", { pkg: false })
+      yield* discovery.pull(base)
+      const root = path.join(cacheDir, "package-rollback")
+      expect(yield* exists(path.join(root, ".redrob-digest"))).toBe(false)
+      expect(yield* exists(path.join(root, ".redrob-package.json"))).toBe(false)
+      expect(yield* exists(path.join(root, ".redrob-cert.json"))).toBe(false)
+      state.delete("package-rollback")
     }),
   )
 })

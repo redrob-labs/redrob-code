@@ -20,6 +20,16 @@ export interface ZipEntry {
   size?: number
   /** Declared compressed size, to forge lying headers. */
   csize?: number
+  /** Local-header-only values used to forge central/local mismatches. */
+  localName?: string
+  localMethod?: number
+  localSize?: number
+  localCsize?: number
+  localSignature?: number
+  /** CRC written to both headers; defaults to the actual data CRC. */
+  crc?: number
+  /** Version needed to extract; 45 marks zip64. */
+  versionNeeded?: number
 }
 
 export interface ZipOptions {
@@ -42,29 +52,30 @@ export const makeZip = (entries: ZipEntry[], options: ZipOptions = {}) => {
     const method = entry.method ?? 8
     const body = method === 8 ? new Uint8Array(deflateRawSync(raw, { level: 9 })) : raw
     const name = enc.encode(entry.name)
+    const localName = enc.encode(entry.localName ?? entry.name)
     const extra = entry.extra ?? new Uint8Array()
     const flags = entry.flags ?? 0x0800
-    const crc = Number(Bun.hash.crc32(raw))
+    const crc = entry.crc ?? Number(Bun.hash.crc32(raw))
     const size = entry.size ?? raw.length
     const csize = entry.csize ?? body.length
     const local = new DataView(new ArrayBuffer(30))
-    local.setUint32(0, 0x04034b50, true)
-    local.setUint16(4, 20, true)
+    local.setUint32(0, entry.localSignature ?? 0x04034b50, true)
+    local.setUint16(4, entry.versionNeeded ?? 20, true)
     local.setUint16(6, flags, true)
-    local.setUint16(8, method, true)
+    local.setUint16(8, entry.localMethod ?? method, true)
     local.setUint16(12, 0x21, true)
     local.setUint32(14, crc, true)
-    local.setUint32(18, csize, true)
-    local.setUint32(22, size, true)
-    local.setUint16(26, name.length, true)
+    local.setUint32(18, entry.localCsize ?? csize, true)
+    local.setUint32(22, entry.localSize ?? size, true)
+    local.setUint16(26, localName.length, true)
     local.setUint16(28, extra.length, true)
     const head = new Uint8Array(local.buffer)
-    chunks.push(head, name, extra, body)
+    chunks.push(head, localName, extra, body)
 
     const cd = new DataView(new ArrayBuffer(46))
     cd.setUint32(0, 0x02014b50, true)
     cd.setUint16(4, entry.madeBy ?? 0x0314, true)
-    cd.setUint16(6, 20, true)
+    cd.setUint16(6, entry.versionNeeded ?? 20, true)
     cd.setUint16(8, flags, true)
     cd.setUint16(10, method, true)
     cd.setUint16(14, 0x21, true)
@@ -76,7 +87,7 @@ export const makeZip = (entries: ZipEntry[], options: ZipOptions = {}) => {
     cd.setUint32(38, entry.external ?? ((entry.mode ?? 0o100644) << 16) >>> 0, true)
     cd.setUint32(42, offset, true)
     central.push(new Uint8Array(cd.buffer), name, extra)
-    offset += head.length + name.length + extra.length + body.length
+    offset += head.length + localName.length + extra.length + body.length
   }
   const cdSize = central.reduce((n, c) => n + c.length, 0)
   const tail: Uint8Array[] = []

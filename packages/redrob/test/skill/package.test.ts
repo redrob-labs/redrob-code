@@ -45,6 +45,7 @@ describe("Package.verifyPackage", () => {
     test("character device", () => one({ name: "dev", mode: 0o020644 }, "non-regular"))
     test("DOS directory attribute", () => one({ name: "dosdir", madeBy: 0x0014, external: 0x10 }, "non-regular"))
     test("DOS reparse point attribute", () => one({ name: "reparse", madeBy: 0x0014, external: 0x400 }, "non-regular"))
+    test("DOS device attribute", () => one({ name: "device", madeBy: 0x0014, external: 0x40 }, "non-regular"))
   })
 
   describe("paths", () => {
@@ -102,8 +103,24 @@ describe("Package.verifyPackage", () => {
 
   describe("format", () => {
     test("zip64 locator", () => rejects(makeZip([{ name: "SKILL.md", data: "x" }], { zip64Locator: true }), "zip64"))
+    test("zip64 entry", () => {
+      const extra = new Uint8Array(20)
+      const view = new DataView(extra.buffer)
+      view.setUint16(0, 1, true)
+      view.setUint16(2, 16, true)
+      view.setBigUint64(4, 1n, true)
+      view.setBigUint64(12, 3n, true)
+      return one({ name: "zip64.bin", data: "x", versionNeeded: 45, size: 0xffffffff, csize: 0xffffffff, extra }, "zip64")
+    })
     test("multi-disk", () => rejects(makeZip([{ name: "SKILL.md", data: "x" }], { disk: 1 }), "multi-disk"))
     test("archive comment", () => rejects(makeZip([{ name: "SKILL.md", data: "x" }], { comment: "hi" }), "format"))
+    test("prepended data changes the central directory offset", () => {
+      const zip = makeZip([{ name: "SKILL.md", data: "x" }])
+      return rejects(Buffer.concat([new Uint8Array([0]), zip]), "format")
+    })
+    test("bad local-header signature", () => one({ name: "bad.md", localSignature: 0 }, "format"))
+    test("local-header name mismatch", () => one({ name: "central.md", localName: "local.md" }, "format"))
+    test("local-header method mismatch", () => one({ name: "method.md", localMethod: 0 }, "format"))
     test("encryption flag", () => one({ name: "a.md", flags: 0x0801 }, "encrypted"))
     test("data descriptor flag", () => one({ name: "a.md", flags: 0x0808 }, "data-descriptor"))
     test("unsupported method", () => one({ name: "a.md", method: 12 }, "method"))
@@ -136,7 +153,10 @@ describe("Package.verifyPackage", () => {
       )
     })
     test("entry inflating past its declared size", () =>
-      one({ name: "bomb.txt", data: "a".repeat(100_000), size: 10 }, "expanded-bytes"))
+      one({ name: "bomb.txt", data: "a".repeat(100_000), size: 10, localSize: 10 }, "expanded-bytes"))
+    test("entry inflating to fewer bytes than declared", () =>
+      one({ name: "short.txt", data: "a", size: 2, localSize: 2 }, "size"))
+    test("CRC mismatch", () => one({ name: "crc.txt", data: "a", crc: 0 }, "format"))
     test("file count over 2000", () =>
       rejects(
         makeZip([
@@ -145,8 +165,15 @@ describe("Package.verifyPackage", () => {
         ]),
         "file-count",
       ))
-    test("per-entry ratio over 20 on a large entry", () =>
-      one({ name: "zeros.bin", data: new Uint8Array(2 * MiB) }, "ratio"))
+    test("per-entry ratio over 20 on a large entry while the archive total stays under 20", () =>
+      rejects(
+        makeZip([
+          { name: "SKILL.md", data: "# Demo" },
+          { name: "zeros.bin", data: new Uint8Array(2 * MiB) },
+          { name: "random.bin", data: crypto.getRandomValues(new Uint8Array(256 * 1024)) },
+        ]),
+        "ratio",
+      ))
     test("total ratio over 20", () =>
       rejects(
         makeZip([
@@ -222,6 +249,16 @@ describe("Package.verifyPackage", () => {
           }),
         },
       )
+      return rejects(bad.zip, "missing-file")
+    })
+    test("duplicate manifest row", () => {
+      const bad = makePackage("demo", "1", { "SKILL.md": "# Demo" }, {
+        manifest: (m) => ({ ...m, files: [...m.files, m.files[0]] }),
+      })
+      return rejects(bad.zip, "manifest")
+    })
+    test("valid manifest without SKILL.md", () => {
+      const bad = makePackage("demo", "1", { "a.md": "a" })
       return rejects(bad.zip, "missing-file")
     })
     test("missing manifest", () => rejects(makeZip([{ name: "SKILL.md", data: "# Demo" }]), "manifest"))
