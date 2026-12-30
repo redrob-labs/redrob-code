@@ -9,6 +9,13 @@ import { ModelV2 } from "@redrob-code/core/model"
 import { ProviderV2 } from "@redrob-code/core/provider"
 import { ProjectV2 } from "@redrob-code/core/project"
 import { SessionRunnerModel } from "@redrob-code/core/session/runner/model"
+import * as LLMSessionRunner from "@redrob-code/core/session/runner/llm"
+import { Database } from "@redrob-code/core/database/database"
+import { AppNodeBuilder } from "@redrob-code/core/effect/app-node-builder"
+import { LayerNode } from "@redrob-code/core/effect/layer-node"
+import { Project } from "@redrob-code/core/project"
+import { ProjectTable } from "@redrob-code/core/project/sql"
+import { SessionTable } from "@redrob-code/core/session/sql"
 import { SessionV2 } from "@redrob-code/core/session"
 import { AbsolutePath } from "@redrob-code/core/schema"
 import { it } from "./lib/effect"
@@ -343,6 +350,62 @@ describe("SessionRunnerModel", () => {
 
       expect(resolved.route.defaults.http?.body).toEqual({})
     }),
+  )
+
+  it.effect("effort from session metadata", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+        .onConflictDoNothing()
+        .run()
+        .pipe(Effect.orDie)
+      const row = (id: string, metadata?: Record<string, unknown>) =>
+        db
+          .insert(SessionTable)
+          .values({
+            id: SessionV2.ID.make(id),
+            project_id: Project.ID.global,
+            slug: id,
+            directory: "/project",
+            title: id,
+            version: "test",
+            ...(metadata === undefined ? {} : { metadata }),
+          })
+          .run()
+          .pipe(Effect.orDie)
+      yield* row("ses_effort_high", { redrob: { runId: "run_1", skill: "docx", effort: "high" } })
+      yield* row("ses_effort_none")
+      yield* row("ses_effort_bad", { redrob: { effort: "max" } })
+      const redrob = ProviderV2.ID.redrob
+      const effort = (id: string, provider: string = redrob, variant?: string) =>
+        LLMSessionRunner.sessionEffort(db, SessionV2.ID.make(id), provider, variant)
+
+      // Stored at create, read back for the Redrob provider; a variant, another provider, an unknown or
+      // absent value send nothing.
+      expect(yield* effort("ses_effort_high")).toEqual({ reasoningEffort: "high" })
+      expect(yield* effort("ses_effort_high", redrob, "low")).toEqual({})
+      expect(yield* effort("ses_effort_high", "openai")).toEqual({})
+      expect(yield* effort("ses_effort_bad")).toEqual({})
+      expect(yield* effort("ses_effort_none")).toEqual({})
+      expect(yield* effort("ses_missing")).toEqual({})
+
+      // Sent: on the Console's OpenAI-compatible Chat route it becomes `reasoning_effort`.
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        model({ type: "aisdk", package: "@ai-sdk/openai-compatible", url: "https://console.example/v1" }),
+      )
+      const body = (options: Record<string, unknown>) =>
+        LLMClient.prepare(
+          LLM.request({
+            model: resolved,
+            prompt: "Hello",
+            providerOptions: { openai: { promptCacheKey: "k", ...options } },
+          }),
+        ).pipe(Effect.map((prepared) => prepared.body))
+      expect(yield* body(yield* effort("ses_effort_high"))).toMatchObject({ reasoning_effort: "high" })
+      expect(JSON.stringify(yield* body(yield* effort("ses_effort_none")))).not.toContain("reasoning_effort")
+    }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([Database.node])))),
   )
 
   it.effect("rejects catalog APIs without a native route", () =>

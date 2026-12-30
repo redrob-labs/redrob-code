@@ -12,6 +12,7 @@ import { Location } from "../location"
 import { AppProcess } from "../process"
 import { PermissionV2 } from "../permission"
 import { MobileProfile } from "../permission/mobile"
+import { RunScope } from "../permission/run-scope"
 import { PositiveInt } from "../schema"
 import { SkillV2 } from "../skill"
 import { which } from "../util/which"
@@ -25,6 +26,12 @@ export const MAX_ARGS = 32
 export const MAX_ARG_CHARS = 1024
 /** Runs per session that may go without asking; later runs ask (PLAN-SPEED-v3 S8). */
 export const RUN_CAP = 40
+/**
+ * Runs per hand-off session the run scope admits without asking (the run's `limits.maxScriptRuns`).
+ * shortcut: fixed at the API's value 60, since `RunScope.Scope` carries no limit; read it from the scope
+ * once the contract adds one.
+ */
+export const MAX_SCOPED_RUNS = 60
 /** Flags whose value the script writes: such a value may not point into the skill folder. */
 const WRITE_FLAGS = new Set(["--out", "--output", "-o", "--save", "--write"])
 /** Default and maximum, in seconds, apart from bash's: a build takes 60-100 s, a cold scan with stress about 600-720 s. */
@@ -264,6 +271,20 @@ const layer = Layer.effectDiscard(
 
               const count = state.runs++
               const resource = `${skill.name}/scripts/${path.relative(path.join(skillRoot, "scripts"), script.file).replaceAll("\\", "/")}`
+              // A hand-off session's run scope (permission/run-scope.ts) replaces the run cap: only an entry of
+              // the approved package, installed unchanged at the scope's root, runs without asking; anything
+              // else in that session asks. The package is re-read here, just before the spawn.
+              const runScope = RunScope.get(context.sessionID)
+              const scoped =
+                runScope !== undefined &&
+                count < MAX_SCOPED_RUNS &&
+                RunScope.key(runScope.root) === RunScope.key(skillRoot) &&
+                RunScope.check(
+                  context.sessionID,
+                  skill.name,
+                  path.relative(skillRoot, script.file).replaceAll("\\", "/"),
+                  script.install,
+                ).ok
               yield* permission
                 .assert({
                   action: name,
@@ -274,7 +295,8 @@ const layer = Layer.effectDiscard(
                     args,
                     cwd,
                     install: script.install,
-                    auto: !script.install && count < RUN_CAP,
+                    auto: runScope === undefined && !script.install && count < RUN_CAP,
+                    scope: scoped,
                   },
                   sessionID: context.sessionID,
                   agent: context.agent,

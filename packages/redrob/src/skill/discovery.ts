@@ -6,6 +6,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
 import { withTransientReadRetry } from "@/util/effect-http-client"
 import { FSUtil } from "@redrob-code/core/fs-util"
 import { Global } from "@redrob-code/core/global"
+import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { Package } from "./package"
 
 const skillConcurrency = 4
@@ -65,8 +66,14 @@ export const activate = Effect.fn("Discovery.activate")(function* (
       if (!keep) return yield* fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore)
       // The old last-known-good is set aside, not deleted, until the replaced install is promoted.
       const prior = `${lkg}.old-${crypto.randomUUID()}`
-      const moved = yield* fs.rename(lkg, prior).pipe(Effect.as(true), Effect.orElseSucceed(() => false))
-      const promoted = yield* fs.rename(backup, lkg).pipe(Effect.as(true), Effect.orElseSucceed(() => false))
+      const moved = yield* fs.rename(lkg, prior).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      )
+      const promoted = yield* fs.rename(backup, lkg).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      )
       if (moved && !promoted) yield* fs.rename(prior, lkg).pipe(Effect.ignore)
       if (!promoted) yield* Effect.logWarning("could not keep the replaced skill install as last-known-good", { root })
       yield* fs.remove(promoted ? prior : backup, { recursive: true, force: true }).pipe(Effect.ignore)
@@ -186,6 +193,17 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
         yield* fs.writeFileString(path.join(staging, ".redrob-version"), version)
         yield* fs.writeFileString(path.join(staging, ".redrob-digest"), pkg.digest)
         if (cert !== undefined) yield* fs.writeFileString(path.join(staging, ".redrob-cert.json"), cert)
+        // Install record (SPEC-P1-P5 v4, section 6.5): hashes of the installed bytes of the generated files,
+        // so a hand-off run scope can tell when any of them changed after install (permission/run-scope.ts).
+        const record: Record<string, string> = {}
+        for (const name of RunScope.INSTALL_ENTRIES) {
+          const bytes = yield* fs.readFile(path.join(staging, name)).pipe(Effect.orElseSucceed(() => undefined))
+          if (bytes !== undefined) record[name] = RunScope.sha256(bytes)
+        }
+        yield* fs.writeFileString(
+          path.join(staging, RunScope.INSTALL_RECORD),
+          JSON.stringify({ schema: 1, digest: pkg.digest.replace(/^sha256:/, ""), files: record }),
+        )
         yield* activate(fs, root, staging, true)
       }).pipe(
         Effect.catch((error) => Effect.logError("failed to install skill package", { skill: skill.name, error })),
