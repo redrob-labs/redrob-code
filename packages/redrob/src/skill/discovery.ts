@@ -6,14 +6,24 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
 import { withTransientReadRetry } from "@/util/effect-http-client"
 import { FSUtil } from "@redrob-code/core/fs-util"
 import { Global } from "@redrob-code/core/global"
+import { Package } from "./package"
 
 const skillConcurrency = 4
+const attempt = <A>(f: () => A) => Effect.try({ try: f, catch: (error) => error })
 const fileConcurrency = 8
+
+class IndexPackage extends Schema.Class<IndexPackage>("IndexPackage")({
+  url: Schema.String,
+  digest: Schema.String,
+  bytes: Schema.Number,
+  record: Schema.optional(Schema.String),
+}) {}
 
 class IndexSkill extends Schema.Class<IndexSkill>("IndexSkill")({
   name: Schema.String,
   files: Schema.Array(Schema.String),
   version: Schema.optional(Schema.String),
+  package: Schema.optional(IndexPackage),
 }) {}
 
 class Index extends Schema.Class<Index>("Index")({
@@ -25,6 +35,42 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@redrob/SkillDiscovery") {}
+
+/**
+ * Swaps a staged skill dir into place without interruption. With `keep`, the replaced install
+ * becomes `<root>.lkg` (one copy) and is restored when activation fails with no install left.
+ */
+export const activate = Effect.fn("Discovery.activate")(function* (
+  fs: FSUtil.Interface,
+  root: string,
+  staging: string,
+  keep: boolean,
+) {
+  const backup = `${root}.old-${crypto.randomUUID()}`
+  const lkg = `${root}.lkg`
+  yield* Effect.uninterruptible(
+    Effect.gen(function* () {
+      const cached = yield* fs.exists(root).pipe(Effect.orDie)
+      if (cached) yield* fs.rename(root, backup)
+      yield* fs.rename(staging, root).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if (cached) yield* fs.rename(backup, root).pipe(Effect.ignore)
+            else if (keep && (yield* fs.exists(lkg).pipe(Effect.orDie))) yield* fs.rename(lkg, root).pipe(Effect.ignore)
+            return yield* Effect.fail(error)
+          }),
+        ),
+      )
+      if (!cached) return
+      if (!keep) return yield* fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore)
+      yield* fs.remove(lkg, { recursive: true, force: true }).pipe(Effect.ignore)
+      yield* fs.rename(backup, lkg).pipe(
+        Effect.catch(() => fs.remove(backup, { recursive: true, force: true })),
+        Effect.ignore,
+      )
+    }),
+  )
+})
 
 const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient.HttpClient> = Layer.effect(
   Service,
@@ -45,6 +91,108 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
         Effect.catch((err) => Effect.logError("failed to download", { url: url, error: err }).pipe(Effect.as(false))),
       )
     })
+
+    const fetchBytes = Effect.fn("Discovery.fetchBytes")(function* (url: string, limit: number) {
+      const res = yield* http.execute(HttpClientRequest.get(url))
+      const length = Number(res.headers["content-length"] ?? 0)
+      if (length > limit) return yield* Effect.fail(new Package.PackageError("compressed-bytes", `${length}`))
+      return new Uint8Array(yield* res.arrayBuffer)
+    })
+
+    /** Resolves an origin-relative package URL; anything outside the index origin is refused. */
+    const resolve = (ref: string, index: string) => {
+      const url = new URL(ref, index)
+      if (url.origin !== new URL(index).origin) throw new Package.PackageError("origin", ref)
+      return url.href
+    }
+
+    // Today's per-file path, unchanged.
+    const pullFiles = Effect.fn("Discovery.pullFiles")(function* (skill: IndexSkill, root: string, host: string) {
+      const versionFile = path.join(root, ".redrob-version")
+      const version = skill.version
+      const current =
+        version === undefined
+          ? undefined
+          : yield* fs.readFileStringSafe(versionFile).pipe(Effect.catch(() => Effect.succeed(undefined)))
+
+      if (version === undefined || current === version) {
+        yield* Effect.forEach(
+          skill.files,
+          (file) => download(new URL(file, `${host}/${skill.name}/`).href, path.join(root, file)),
+          { concurrency: fileConcurrency, discard: true },
+        )
+        return
+      }
+      const staging = `${root}.tmp-${crypto.randomUUID()}`
+      yield* Effect.gen(function* () {
+        const downloaded = yield* Effect.forEach(
+          skill.files,
+          (file) => download(new URL(file, `${host}/${skill.name}/`).href, path.join(staging, file)),
+          { concurrency: fileConcurrency },
+        )
+        if (!downloaded.every(Boolean)) return
+        if (!(yield* fs.exists(path.join(staging, "SKILL.md")).pipe(Effect.orDie))) return
+        yield* fs.writeFileString(path.join(staging, ".redrob-version"), version)
+        yield* activate(fs, root, staging, false)
+      }).pipe(
+        Effect.catch((error) => Effect.logError("failed to refresh skill", { skill: skill.name, error })),
+        Effect.ensuring(fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore)),
+      )
+    })
+
+    // Archive path (contract C-PKG 6): one verified download, fresh staging, atomic swap, last-known-good kept.
+    const pullPackage = Effect.fn("Discovery.pullPackage")(function* (
+      skill: IndexSkill,
+      pkg: IndexPackage,
+      version: string,
+      root: string,
+      index: string,
+    ) {
+      const current = yield* fs
+        .readFileStringSafe(path.join(root, ".redrob-version"))
+        .pipe(Effect.orElseSucceed(() => undefined))
+      const digest = yield* fs
+        .readFileStringSafe(path.join(root, ".redrob-digest"))
+        .pipe(Effect.orElseSucceed(() => undefined))
+      if (current === version && digest === pkg.digest && (yield* fs.existsSafe(path.join(root, "SKILL.md")))) return
+
+      const staging = `${root}.tmp-${crypto.randomUUID()}`
+      yield* Effect.gen(function* () {
+        const bytes = yield* fetchBytes(yield* attempt(() => resolve(pkg.url, index)), Package.LIMITS.archiveBytes)
+        const verified = yield* Effect.tryPromise({
+          try: () => Package.verifyPackage(bytes, { name: skill.name, version, digest: pkg.digest, bytes: pkg.bytes }),
+          catch: (error) => error,
+        })
+        const cert =
+          pkg.record === undefined ? undefined : yield* fetchRecord(pkg.record, pkg.digest, index, skill.name)
+
+        yield* fs.ensureDir(cache)
+        yield* fs.makeDirectory(staging)
+        for (const [name, data] of verified.files) yield* fs.writeWithDirs(path.join(staging, name), data)
+        yield* fs.writeFileString(path.join(staging, ".redrob-version"), version)
+        yield* fs.writeFileString(path.join(staging, ".redrob-digest"), pkg.digest)
+        if (cert !== undefined) yield* fs.writeFileString(path.join(staging, ".redrob-cert.json"), cert)
+        yield* activate(fs, root, staging, true)
+      }).pipe(
+        Effect.catch((error) => Effect.logError("failed to install skill package", { skill: skill.name, error })),
+        Effect.ensuring(fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore)),
+      )
+    })
+
+    /** Returns the record text only when its digest names this archive; otherwise warns and returns undefined. */
+    const fetchRecord = (ref: string, digest: string, index: string, skill: string) =>
+      Effect.gen(function* () {
+        const bytes = yield* fetchBytes(yield* attempt(() => resolve(ref, index)), 1024 * 1024)
+        const text = yield* attempt(() => new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+        const record = (yield* attempt(() => JSON.parse(text))) as { digest?: unknown } | null
+        if (record?.digest === digest) return text
+        yield* Effect.logWarning("certification record digest mismatch; skipping record", { skill })
+        return undefined
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("failed to fetch certification record", { skill, error }).pipe(Effect.as(undefined)),
+        ),
+      )
 
     const pull = Effect.fn("Discovery.pull")(function* (url: string) {
       const base = url.endsWith("/") ? url : `${url}/`
@@ -77,53 +225,18 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
         (skill) =>
           Effect.gen(function* () {
             const root = path.join(cache, skill.name)
-            const versionFile = path.join(root, ".redrob-version")
-            const version = skill.version
-            const current =
-              version === undefined
-                ? undefined
-                : yield* fs.readFileStringSafe(versionFile).pipe(Effect.catch(() => Effect.succeed(undefined)))
-
-            if (version === undefined || current === version) {
-              yield* Effect.forEach(
-                skill.files,
-                (file) => download(new URL(file, `${host}/${skill.name}/`).href, path.join(root, file)),
-                { concurrency: fileConcurrency, discard: true },
-              )
-            } else {
-              const token = crypto.randomUUID()
-              const staging = `${root}.tmp-${token}`
-              const backup = `${root}.old-${token}`
-              yield* Effect.gen(function* () {
-                const downloaded = yield* Effect.forEach(
-                  skill.files,
-                  (file) => download(new URL(file, `${host}/${skill.name}/`).href, path.join(staging, file)),
-                  { concurrency: fileConcurrency },
-                )
-                if (!downloaded.every(Boolean)) return
-                if (!(yield* fs.exists(path.join(staging, "SKILL.md")).pipe(Effect.orDie))) return
-                yield* fs.writeFileString(path.join(staging, ".redrob-version"), version)
-                yield* Effect.uninterruptible(
-                  Effect.gen(function* () {
-                    const cached = yield* fs.exists(root).pipe(Effect.orDie)
-                    if (cached) yield* fs.rename(root, backup)
-                    yield* fs.rename(staging, root).pipe(
-                      Effect.catch((error) =>
-                        Effect.gen(function* () {
-                          if (cached) yield* fs.rename(backup, root).pipe(Effect.ignore)
-                          return yield* Effect.fail(error)
-                        }),
-                      ),
-                    )
-                    if (cached) yield* fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore)
-                  }),
-                )
-              }).pipe(
-                Effect.catch((error) => Effect.logError("failed to refresh skill", { skill: skill.name, error })),
-                Effect.ensuring(fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore)),
-              )
+            const installed = () => fs.existsSafe(path.join(root, "SKILL.md"))
+            if (skill.package === undefined || skill.version === undefined) yield* pullFiles(skill, root, host)
+            else {
+              yield* pullPackage(skill, skill.package, skill.version, root, index)
+              const lkg = `${root}.lkg`
+              if (!(yield* installed()) && (yield* fs.existsSafe(path.join(lkg, "SKILL.md")))) {
+                yield* fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)
+                yield* fs.rename(lkg, root).pipe(Effect.ignore)
+              }
+              if (!(yield* installed())) yield* pullFiles(skill, root, host)
             }
-            return (yield* fs.exists(path.join(root, "SKILL.md")).pipe(Effect.orDie)) ? root : null
+            return (yield* installed()) ? root : null
           }),
         { concurrency: skillConcurrency },
       )
