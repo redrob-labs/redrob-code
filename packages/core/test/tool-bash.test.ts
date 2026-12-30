@@ -372,12 +372,16 @@ describe("BashTool", () => {
             return FSUtil.Service.of({
               ...filesystem,
               resolve: (target) =>
-                target === "/d" ? Effect.die(new Error("EUNKNOWN: realpath D:/")) : filesystem.resolve(target),
+                target === "/d" || path.basename(target) === "gone"
+                  ? Effect.die(new Error("EUNKNOWN: realpath D:/"))
+                  : filesystem.resolve(target),
             })
           }),
         ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
         const target = path.join(outside.path, "secret.txt")
-        const command = `cd /d ${active.path} && type ${target} && echo ok`
+        // The token resolves but its directory does not: that dirname is skipped too.
+        const orphan = path.join(outside.path, "gone", "file.txt")
+        const command = `cd /d ${active.path} && type ${target} ${orphan} && echo ok`
         return withTool(
           active.path,
           (registry) => settleTool(registry, call({ command })),
@@ -393,6 +397,7 @@ describe("BashTool", () => {
               const text = notes?.type === "text" ? notes.text : ""
               expect(text).toContain("Warnings:")
               expect(text).toContain(path.join(realpathSync(outside.path), "*").replaceAll("\\", "/"))
+              expect(text).not.toContain("gone")
             }),
           ),
         )
