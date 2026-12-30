@@ -476,7 +476,11 @@ export interface ConsoleModelSwitch {
 export interface ConsoleRoute<T> {
   readonly body: T
   readonly switched?: ConsoleModelSwitch
+  /** JSON bytes the budget cut from the body; 0 when it went out unchanged. */
+  readonly cutBytes: number
 }
+
+const cut = <T>(from: unknown, to: T) => (to === from ? 0 : Math.max(0, bytes(from) - bytes(to)))
 
 const budgetFor = (model: string, limit: ConsoleRouteBudget | undefined) => ({
   bytes: limit?.bytes ?? CONSOLE_MAX_BODY_BYTES,
@@ -489,21 +493,27 @@ const budgetFor = (model: string, limit: ConsoleRouteBudget | undefined) => ({
  * The vision model wins only when it keeps more images; otherwise the notes go in.
  */
 export function routeConsoleBody<T>(body: T, limit?: ConsoleRouteBudget): ConsoleRoute<T> {
-  if (!isRecord(body) || !Array.isArray(body.messages) || typeof body.model !== "string")
-    return { body: budgetConsoleBody(body, limit?.bytes) }
+  if (!isRecord(body) || !Array.isArray(body.messages) || typeof body.model !== "string") {
+    const budgeted = budgetConsoleBody(body, limit?.bytes)
+    return { body: budgeted, cutBytes: cut(body, budgeted) }
+  }
   const model = body.model
   const images = imageCount(body.messages)
   const blind = images > 0 && consoleImageInput(model) === false
   const own = budgetConsoleBody(body, { ...budgetFor(model, limit), noImages: blind }) as Json
   const kept = imageCount(own.messages as unknown[])
-  if (images === 0 || kept === images) return { body: own as T }
+  if (images === 0 || kept === images) return { body: own as T, cutBytes: cut(body, own) }
   const vision = consoleVisionModel(model)
   if (vision) {
     const moved: Json = budgetConsoleBody({ ...body, model: vision } as Json, budgetFor(vision, limit))
     if (imageCount(moved.messages as unknown[]) > kept)
-      return { body: moved as T, switched: { from: model, to: vision, reason: blind ? "no-image-input" : "limit" } }
+      return {
+        body: moved as T,
+        switched: { from: model, to: vision, reason: blind ? "no-image-input" : "limit" },
+        cutBytes: cut(body, moved),
+      }
   }
-  return { body: own as T }
+  return { body: own as T, cutBytes: cut(body, own) }
 }
 
 /** String form of routeConsoleBody: parses only when a limit or an image may apply. */
@@ -514,15 +524,15 @@ export function routeConsoleBodyText(text: string, limit?: ConsoleRouteBudget): 
     limit?.charsByModel !== undefined ||
     text.includes('"image_url"') ||
     encoder.encode(text).length > byteLimit
-  if (!mayApply) return { body: text }
+  if (!mayApply) return { body: text, cutBytes: 0 }
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch {
-    return { body: text }
+    return { body: text, cutBytes: 0 }
   }
   const route = routeConsoleBody(parsed, limit)
-  return route.body === parsed ? { body: text } : { body: JSON.stringify(route.body), switched: route.switched }
+  return route.body === parsed ? { body: text, cutBytes: 0 } : { ...route, body: JSON.stringify(route.body) }
 }
 
 /** String form for fetch wrappers: parses, budgets and re-encodes only when it may be over. */
@@ -569,6 +579,31 @@ export interface ConsoleAttempt {
   /** Bytes the budgeter cut from the original body. */
   readonly cutBytes: number
 }
+
+/**
+ * Where one console request's time went, logged once per attempt by both engines ("console request
+ * timing"). Sizes and timings only, never prompt content.
+ */
+export interface ConsoleTiming extends ConsoleAttempt {
+  readonly session?: string
+  /** Epoch ms the request went out. */
+  readonly sentAt: number
+  /** Ms from sending to the response headers. */
+  readonly headersMs?: number
+  /** Ms from sending to the first chunk carrying model output (text, reasoning or a tool call). */
+  readonly firstDeltaMs?: number
+  readonly status?: number
+  readonly requestId?: string
+  /** Error name when the send failed (a header timeout, an abort). */
+  readonly error?: string
+}
+
+/** The console's first chunk only announces the role; output chunks name one of these fields. */
+export const CONSOLE_OUTPUT_DELTA = /"(?:content|reasoning_content|tool_calls)":(?!null|"")/
+
+/** The request id the console (or Vercel in front of it) puts on the response, if any. */
+export const consoleRequestId = (header: (name: string) => string | null | undefined) =>
+  header("x-redrob-request-id") ?? header("x-request-id") ?? header("x-vercel-id") ?? undefined
 
 /**
  * Sends a console request budgeted (and routed, for images) to the limits known for its model.

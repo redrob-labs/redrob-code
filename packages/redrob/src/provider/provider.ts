@@ -44,7 +44,13 @@ import {
   consoleModelID,
   type ConsoleModelInfo,
 } from "@redrob-code/core/plugin/provider/redrob-constants"
-import { sendConsoleBudgeted, type ConsoleAttempt } from "@redrob-code/core/plugin/provider/redrob-body-budget"
+import {
+  CONSOLE_OUTPUT_DELTA,
+  consoleRequestId,
+  sendConsoleBudgeted,
+  type ConsoleAttempt,
+  type ConsoleTiming,
+} from "@redrob-code/core/plugin/provider/redrob-body-budget"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
@@ -109,26 +115,7 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   })
 }
 
-/** Where one console request's time went. Sizes and timings only, never prompt content. */
-export interface ConsoleTiming extends ConsoleAttempt {
-  readonly session?: string
-  /** Epoch ms the request went out. */
-  readonly sentAt: number
-  /** Ms from sending to the response headers. */
-  readonly headersMs?: number
-  /** Ms from sending to the first chunk carrying model output (text, reasoning or a tool call). */
-  readonly firstDeltaMs?: number
-  readonly status?: number
-  readonly requestId?: string
-  /** Error name when the send failed (a header timeout, an abort). */
-  readonly error?: string
-}
-
-// The console's first chunk only announces the role; output chunks name one of these fields.
-const OUTPUT_DELTA = /"(?:content|reasoning_content|tool_calls)":(?!null|"")/
-
-const requestId = (headers: Headers) =>
-  headers.get("x-redrob-request-id") ?? headers.get("x-request-id") ?? headers.get("x-vercel-id") ?? undefined
+export type { ConsoleTiming }
 
 /**
  * Wraps a console send so each attempt logs one ConsoleTiming line (REVIEW-15 finding 4: the 300 s
@@ -156,7 +143,7 @@ export function timeConsoleSend(
       sentAt,
       headersMs: Date.now() - sentAt,
       status: response.status,
-      requestId: requestId(response.headers),
+      requestId: consoleRequestId((name) => response.headers.get(name)),
     }
     if (!response.ok || !response.body) {
       log(line)
@@ -172,7 +159,7 @@ export function timeConsoleSend(
     const stream = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
-          if (!logged && OUTPUT_DELTA.test(decoder.decode(chunk, { stream: true }))) done(Date.now() - sentAt)
+          if (!logged && CONSOLE_OUTPUT_DELTA.test(decoder.decode(chunk, { stream: true }))) done(Date.now() - sentAt)
           controller.enqueue(chunk)
         },
         flush: () => done(),
