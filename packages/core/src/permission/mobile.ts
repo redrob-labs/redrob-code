@@ -10,8 +10,9 @@ export * as MobileProfile from "./mobile"
  * - saved "always allow" permissions do not apply to it: the desktop's remembered approvals are not
  *   the phone's;
  * - every dangerous action asks, even where the agent's configured ruleset says allow. Dangerous is
- *   the agent's own shell and file-write tools (`bash`, `edit`, `external_directory`) plus every
- *   action the forwarder classified as dangerous from MCP annotations (`app:*` tools).
+ *   the agent's own shell, file-write and skill-script tools (`bash`, `edit`, `external_directory`,
+ *   `run_skill_script`) plus every action the forwarder classified as dangerous from MCP annotations
+ *   (`app:*` tools).
  *
  * A configured `deny` still wins. The registry is process state on `globalThis` under a
  * `Symbol.for` key, so the forwarder (same process inside `redrob serve --register`) and this
@@ -80,8 +81,11 @@ type Registry = {
 /** What a folder grant covers in `edits`: reads and edits inside the folder, never `bash`. */
 const GRANT_ACTIONS: readonly string[] = ["external_directory", "read", "edit", "write"]
 
+/** A loaded skill's own Python script (tool/run-skill-script.ts): runs without asking only inside a grant. */
+export const SKILL_SCRIPT_ACTION = "run_skill_script"
+
 /** Agent tools that are dangerous when the phone is driving, whatever their annotations. */
-export const AGENT_DANGEROUS_ACTIONS: readonly string[] = ["bash", "edit", "external_directory"]
+export const AGENT_DANGEROUS_ACTIONS: readonly string[] = ["bash", "edit", "external_directory", SKILL_SCRIPT_ACTION]
 
 /** The name rule from the design: these verbs make a tool dangerous by name alone. */
 export const DANGEROUS_NAME = /(delete|remove|send|share|pay|purchase|transfer|publish)/i
@@ -154,7 +158,7 @@ function real(value: string): string | undefined {
 }
 
 /** The path as the filesystem resolves it now: the nearest existing ancestor made canonical, plus the rest. */
-function canonicalNow(value: string): string | undefined {
+export function canonicalNow(value: string): string | undefined {
   let anchor = path.resolve(value)
   const rest: string[] = []
   for (;;) {
@@ -249,6 +253,16 @@ export function decide(
     current === "edits" &&
     GRANT_ACTIONS.includes(action) &&
     insideGrant(sessionID, action === "external_directory" ? resource.replace(/[\\/]\*$/, "") : resource)
+  )
+    return "allow"
+  // A skill script the tool cleared for this grant (every path arg inside it, not an install script, under
+  // the per-session cap: tool/run-skill-script.ts) runs; with no grant, or anything else, it asks below.
+  if (
+    current === "edits" &&
+    action === SKILL_SCRIPT_ACTION &&
+    metadata?.auto === true &&
+    typeof metadata.cwd === "string" &&
+    insideGrant(sessionID, metadata.cwd)
   )
     return "allow"
   // A configured allow for an outside folder (the skill roots, plugin/agent.ts) counts for reads only.
