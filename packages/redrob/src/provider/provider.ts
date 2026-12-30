@@ -158,8 +158,7 @@ export function timeConsoleSend(
     }
     const decoder = new TextDecoder()
     const reader = response.body.getReader()
-    // The last decoded characters are kept so a field name split across two chunks still matches.
-    let tail = ""
+    let carry = ""
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         const part = await reader.read().catch((error: unknown) => {
@@ -171,9 +170,12 @@ export function timeConsoleSend(
           return controller.close()
         }
         if (!logged) {
-          const text = tail + decoder.decode(part.value, { stream: true })
-          if (CONSOLE_OUTPUT_DELTA.test(text)) done({ firstDeltaMs: Date.now() - sentAt })
-          tail = text.slice(-32)
+          const text = carry + decoder.decode(part.value, { stream: true })
+          const complete = text.lastIndexOf("\n") + 1
+          if (complete && CONSOLE_OUTPUT_DELTA.test(text.slice(0, complete))) {
+            done({ firstDeltaMs: Date.now() - sentAt })
+          }
+          carry = text.slice(complete)
         }
         controller.enqueue(part.value)
       },

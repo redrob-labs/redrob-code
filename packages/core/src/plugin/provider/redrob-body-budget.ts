@@ -619,15 +619,14 @@ export async function sendConsoleBudgeted(
   onSwitch?: (change: ConsoleModelSwitch) => void,
   onAttempt?: (attempt: ConsoleAttempt) => void,
 ) {
-  const report = (attempt: number, body: string) => {
+  const report = (attempt: number, body: string, cutBytes: number) => {
     if (!onAttempt) return
     const bytes = Buffer.byteLength(body)
-    const budgeted = body !== text
-    onAttempt({ attempt, bytes, budgeted, cutBytes: budgeted ? Math.max(0, Buffer.byteLength(text) - bytes) : 0 })
+    onAttempt({ attempt, bytes, budgeted: body !== text, cutBytes })
   }
   const first = routeConsoleBodyText(text)
   if (first.switched) onSwitch?.(first.switched)
-  report(1, first.body)
+  report(1, first.body, first.cutBytes)
   const response = await send(first.body)
   if (response.status !== 400 && response.status !== 413) return response
   const limit = parseConsoleCharLimit(
@@ -642,6 +641,6 @@ export async function sendConsoleBudgeted(
   const retry = routeConsoleBodyText(text, remembered ? undefined : { charsByModel: { [model]: limit } })
   if (retry.body === first.body) return response
   if (retry.switched) onSwitch?.(retry.switched)
-  report(2, retry.body)
+  report(2, retry.body, retry.cutBytes)
   return send(retry.body)
 }

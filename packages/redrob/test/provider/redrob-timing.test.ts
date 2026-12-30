@@ -92,6 +92,56 @@ describe("console request timing", () => {
     expect(lines[0]!.firstDeltaMs).toBeGreaterThanOrEqual(0)
   })
 
+  test("incomplete SSE lines do not count as output", async () => {
+    for (const chunks of [
+      ['data: {"choices":[{"delta":{"role":"assistant","content":', "null}}]}\n\n", "data: [DONE]\n\n"],
+      ['data: {"choices":[{"delta":{"content":"', '"}}]}\n\n', "data: [DONE]\n\n"],
+    ]) {
+      const lines: Provider.ConsoleTiming[] = []
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+          controller.close()
+        },
+      })
+      const timed = Provider.timeConsoleSend(
+        async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+        "ses_incomplete",
+        (line) => lines.push(line),
+      )
+
+      await (await timed.send(BODY)).text()
+      expect(lines).toHaveLength(1)
+      expect(lines[0]!.firstDeltaMs).toBeUndefined()
+    }
+  })
+
+  test("consumer cancellation logs once and cancels the source", async () => {
+    const lines: Provider.ConsoleTiming[] = []
+    let sourceCancelled = false
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'))
+      },
+      cancel() {
+        sourceCancelled = true
+      },
+    })
+    const timed = Provider.timeConsoleSend(
+      async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+      "ses_cancel",
+      (line) => lines.push(line),
+    )
+
+    const reader = (await timed.send(BODY)).body!.getReader()
+    await reader.read()
+    await reader.cancel()
+
+    expect(lines).toEqual([expect.objectContaining({ session: "ses_cancel", status: 200, error: "cancelled" })])
+    expect(lines[0]!.firstDeltaMs).toBeUndefined()
+    expect(sourceCancelled).toBeTrue()
+  })
+
   test("a body stream that errors after headers logs one line with the error name", async () => {
     const lines: Provider.ConsoleTiming[] = []
     const body = new ReadableStream<Uint8Array>({
