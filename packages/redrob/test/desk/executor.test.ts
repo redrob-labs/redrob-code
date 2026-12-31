@@ -67,6 +67,7 @@ function fakeChat(beats: (Beat | ChatError)[] = []) {
       duplicate: false,
       version: 1,
     }),
+    executorEvent: async (auth: ExecutorAuth) => ({ duplicate: false, version: auth.version + 1 }),
     executorFinish: async (_auth: ExecutorAuth, body: FinishRequest) => {
       calls.push(`finish ${body.status}`)
       finishes.push(body)

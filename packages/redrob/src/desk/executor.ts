@@ -19,7 +19,7 @@ import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
-import { noConsent, runnerState, sendEvents, serial, type Queue } from "./run-events"
+import { noConsent, readCapped, runnerState, same, sendEvents, serial, sniff, type Queue } from "./run-events"
 import {
   BEAT_INTERVAL_MS,
   EVENT_TAIL_MS,
@@ -63,8 +63,7 @@ const OMITTED_NAME_MAX = 200
 const UPLOAD_TRIES = 3
 
 export type ExecutorDaemon = Pick<DaemonApi, "raw">
-/** A journal entry plus the last stage event E10 took (SPEC-WAVE-C C3 `events.sent`). */
-type JournalEntry = ExecutorJournalEntry & { readonly events?: { readonly sent: number } }
+type JournalEntry = ExecutorJournalEntry
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
 
 /** A verified package install (redrob skill/discovery.ts archive path). */
@@ -214,19 +213,7 @@ export function safeName(name: string, taken: Set<string>, max: number = IMPORT_
   return candidate
 }
 
-/** What a file's first bytes say it is, for the formats we know. */
-function sniff(head: Uint8Array): string | undefined {
-  const starts = (...bytes: number[]) => bytes.every((b, i) => head[i] === b)
-  const ascii = (at: number, text: string) => [...text].every((c, i) => head[at + i] === c.charCodeAt(0))
-  if (ascii(0, "%PDF-")) return "pdf"
-  if (starts(0x50, 0x4b, 0x03, 0x04)) return "zip"
-  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png"
-  if (starts(0xff, 0xd8, 0xff)) return "jpeg"
-  if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return "gif"
-  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "webp"
-  return undefined
-}
-
+/** File signatures accepted for imported files. */
 const MAGIC: Readonly<Record<string, string>> = {
   pdf: "pdf",
   docx: "zip",
@@ -239,8 +226,6 @@ const MAGIC: Readonly<Record<string, string>> = {
   gif: "gif",
   webp: "webp",
 }
-
-const same = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b)
 
 /** A real folder that resolves to itself: not a link, junction or reparse point. */
 async function isOwnFolder(dir: string): Promise<boolean> {
@@ -255,21 +240,6 @@ async function checkFolders(folder: string, assets: string, target: string): Pro
   if (!(await isOwnFolder(folder)) || !(await isOwnFolder(assets))) throw new ImportError("the run folder changed")
   if (!same(path.dirname(assets), folder) || !same(path.dirname(target), assets))
     throw new ImportError("the run folder changed")
-}
-
-/** A regular file's bytes, read through one handle; undefined when it is over `max` bytes. */
-async function readCapped(file: string, max: number): Promise<Uint8Array | undefined> {
-  const handle = await open(file, "r")
-  try {
-    const info = await handle.stat()
-    if (!info.isFile()) throw new Error("not a regular file")
-    if (info.size > max) return undefined
-    const bytes = new Uint8Array(info.size)
-    const { bytesRead } = await handle.read(bytes, 0, info.size, 0)
-    return bytes.subarray(0, bytesRead)
-  } finally {
-    await handle.close()
-  }
 }
 
 async function fileHash(file: string): Promise<string> {
@@ -613,9 +583,10 @@ export class ExecutorRunner {
         return
       } else result = { status: "failed", error: message(error) }
     } finally {
-      state.closed = true
       if (state.timer) clearInterval(state.timer)
       if (state.tailTimer) clearInterval(state.tailTimer)
+      await state.tailing
+      state.closed = true
     }
     if (!result) {
       await dropEntry(claim.id)
@@ -818,26 +789,26 @@ export class ExecutorRunner {
   }
 
   private async sendEvents(state: Running): Promise<void> {
-    const event = this.chat.executorEvent?.bind(this.chat)
-    if (!event || !state.folder || !state.previews || state.ending || state.closed) return
+    if (!state.folder || !state.previews || state.ending || state.closed) return
     try {
       await sendEvents({
         folder: state.folder,
         sent: state.sent,
         call: (job) => this.call(state, job),
         upload: (auth, file) => this.chat.executorUpload(auth, file),
-        event,
+        event: (auth, body) => this.chat.executorEvent(auth, body),
         save: async (sent) => {
           state.sent = sent
-          await patchEntry(state.auth.runId, { events: { sent } })
         },
         stopped: () => state.ending !== undefined || state.closed === true,
         warn: (line) => this.log.warn(line),
       })
     } catch (error) {
-      // No consent on the server's side: stop sending events; the run itself goes on.
-      // A refused event (400) would be refused on every pass: stop events too, with the cursor kept.
-      if (noConsent(error) || (error instanceof ChatError && error.status === 400)) {
+      // A refused event (400) or non-gap 422 would be refused on every pass: stop events too, with the cursor kept.
+      if (
+        noConsent(error) ||
+        (error instanceof ChatError && (error.status === 400 || (error.status === 422 && error.expectedSeq === undefined)))
+      ) {
         state.previews = false
         this.log.warn(`executor: run ${state.auth.runId} stage events stopped (${message(error)})`)
       } else this.conflict(state, error)

@@ -46,6 +46,7 @@ function fakeChat(grantAccepted: boolean, beats: (Beat | ChatError)[] = []) {
       return next ?? { status: "running" as const, version: auth.version, cancelRequested: false, leaseUntil: null }
     },
     executorUpload: async () => ({ attachmentId: "att", duplicate: false, version: 1 }),
+    executorEvent: async (auth: { version: number }) => ({ duplicate: false, version: auth.version }),
     executorFinish: async () => {
       calls.push("finish")
     },

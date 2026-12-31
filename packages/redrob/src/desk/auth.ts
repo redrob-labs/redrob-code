@@ -26,9 +26,9 @@ import {
   type ExecutorAuth,
   type FinishRequest,
   type ProgressRequest,
+  type UploadFile,
   type UploadResult,
 } from "./executor-contract"
-import type { UploadFile } from "./run-events"
 
 export const CLIENT_ID = "redrob-code"
 export const SCOPE = "openid profile email"
@@ -315,8 +315,10 @@ export class ChatError extends Error {
     message: string,
     /** The parsed 409 body of an executor route (`BeatConflictJson`), when it was one. */
     readonly conflict?: BeatConflict,
-    /** The `message` of a 403 body, when it was a string. */
-    readonly refusal?: string,
+    /** Stable machine-readable error code from the response body. */
+    readonly code?: string,
+    /** The next sequence the API expects on a 422 gap. */
+    readonly expectedSeq?: number,
   ) {
     super(message)
   }
@@ -394,13 +396,17 @@ export class ChatApi {
       response = await send()
     }
     if (!response.ok) {
-      const body = [403, 409].includes(response.status) ? await response.json().catch(() => undefined) : undefined
-      const refusal = (body as { message?: unknown } | undefined)?.message
+      const body = [403, 409, 422].includes(response.status) ? await response.json().catch(() => undefined) : undefined
+      const errorCode = (body as { code?: unknown } | undefined)?.code
+      const expectedSeq = (body as { expectedSeq?: unknown } | undefined)?.expectedSeq
       throw new ChatError(
         response.status,
         `${path}: ${response.status}`,
         response.status === 409 ? conflictOf(body) : undefined,
-        response.status === 403 && typeof refusal === "string" ? refusal : undefined,
+        typeof errorCode === "string" ? errorCode : undefined,
+        response.status === 422 && typeof expectedSeq === "number" && Number.isSafeInteger(expectedSeq)
+          ? expectedSeq
+          : undefined,
       )
     }
     return response

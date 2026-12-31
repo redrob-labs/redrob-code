@@ -11,8 +11,9 @@ import type {
   ExecutorAuth,
   FinishRequest,
   ProgressRequest,
+  UploadFile,
 } from "../../src/desk/executor-contract"
-import { NO_PREVIEW_CONSENT_TEXT } from "../../src/desk/executor-contract"
+import { NO_PREVIEW_CONSENT_CODE } from "../../src/desk/executor-contract"
 import {
   eventRequest,
   journal,
@@ -20,7 +21,6 @@ import {
   runnerState,
   sendEvents,
   serial,
-  type UploadFile,
 } from "../../src/desk/run-events"
 import { machine, settingsPath } from "../../src/desk/settings"
 
@@ -311,12 +311,13 @@ describe("runner stage events", () => {
         expect(event.note).toBeUndefined()
       } else {
         expect(event.attachmentId).toBeUndefined()
-        expect(event.note).toStartWith("preview not sent: ")
+        expect(event.note).toBeUndefined()
+        expect(event.noteCode).toBe(event.seq === 5 ? "preview_too_large" : "preview_refused")
       }
     }
-    expect(server.events.find((event) => event.seq === 5)?.note).toBe("preview not sent: too large")
-    expect(server.events.find((event) => event.seq === 6)?.note).toBe("preview not sent: not a PNG, JPEG or WebP image")
-    expect(server.events.find((event) => event.seq === 4)?.note).toBe("preview not sent: a link")
+    expect(server.events.find((event) => event.seq === 5)?.noteCode).toBe("preview_too_large")
+    expect(server.events.find((event) => event.seq === 6)?.noteCode).toBe("preview_refused")
+    expect(server.events.find((event) => event.seq === 4)?.noteCode).toBe("preview_refused")
     // Every event is in before the finish.
     expect(server.calls.indexOf("finish done")).toBeGreaterThan(server.calls.indexOf("event 9"))
   })
@@ -358,7 +359,7 @@ describe("runner stage events", () => {
     await machine()
     for (const refused of ["upload", "event"] as const) {
       const server = fakeChat(claim(true))
-      const consent = () => new ChatError(403, "events: 403", undefined, NO_PREVIEW_CONSENT_TEXT)
+      const consent = () => new ChatError(403, "events: 403", undefined, NO_PREVIEW_CONSENT_CODE)
       const upload = server.chat.executorUpload
       const event = server.chat.executorEvent
       server.chat.executorUpload = async (auth, file) => {
@@ -441,6 +442,42 @@ describe("runner stage events", () => {
     expect(server.calls.at(-1)).toBe("finish done")
   })
 
+  test("a failing run waits for its in-flight preview event before finish", async () => {
+    await machine()
+    const server = fakeChat(claim(true))
+    let signalUpload!: () => void
+    let releaseUpload!: () => void
+    const uploadStarted = new Promise<void>((resolve) => (signalUpload = resolve))
+    const uploadReleased = new Promise<void>((resolve) => (releaseUpload = resolve))
+    server.chat.executorUpload = async (auth, file) => {
+      server.calls.push(`upload ${file.engineAttachmentId}`)
+      signalUpload()
+      await uploadReleased
+      return { attachmentId: `att-${file.engineAttachmentId}`, duplicate: false, version: auth.version + 1 }
+    }
+    await runOnce(
+      server.chat,
+      daemon({
+        looks: 6,
+        onPrompt: async (folder) => {
+          await writeRun(folder, "png/p01.png", PNG)
+          await writeRun(
+            folder,
+            ".run/events.jsonl",
+            lines({ seq: 1, kind: "page", pass: 1, page: 1, pages: 1, file: "png/p01.png", sha256: hex(PNG) }),
+          )
+          await uploadStarted
+          releaseUpload()
+          throw new Error("prompt failed")
+        },
+      }),
+      3,
+    )
+    expect(server.calls.indexOf("event 1")).toBeGreaterThan(server.calls.indexOf("upload preview:1"))
+    expect(server.calls.indexOf("finish failed")).toBeGreaterThan(server.calls.indexOf("event 1"))
+    expect(server.finishes).toMatchObject([{ status: "failed", error: "prompt failed" }])
+  })
+
   test("another 403 does not stop stage events", async () => {
     await machine()
     const server = fakeChat(claim(true))
@@ -486,6 +523,25 @@ describe("runner stage events", () => {
     expect(server.calls.filter((call) => call.startsWith("event"))).toEqual(["event 1"])
     expect(server.finishes).toMatchObject([{ status: "done" }])
   })
+
+  test("a non-gap 422 stops stage events instead of retrying it", async () => {
+    await machine()
+    const server = fakeChat(claim(true))
+    server.chat.executorEvent = async (_auth, body) => {
+      server.calls.push(`event ${body.seq}`)
+      throw new ChatError(422, "events: 422")
+    }
+    await runOnce(
+      server.chat,
+      daemon({
+        looks: 6,
+        onPrompt: (folder) => writeRun(folder, ".run/events.jsonl", lines({ seq: 1, kind: "page" })),
+      }),
+      3,
+    )
+    expect(server.calls.filter((call) => call.startsWith("event"))).toEqual(["event 1"])
+    expect(server.finishes).toMatchObject([{ status: "done" }])
+  })
 })
 
 describe("stage event rules", () => {
@@ -496,12 +552,12 @@ describe("stage event rules", () => {
   }
   const auth: ExecutorAuth = { runId: RUN, secret: "k", machineId: "m", version: 1, packageDigest: DIGEST }
 
-  test("no consent is only the API's no-consent refusal", () => {
-    expect(noConsent(new ChatError(403, "x", undefined, NO_PREVIEW_CONSENT_TEXT))).toBe(true)
-    expect(noConsent(new ChatError(403, "x", undefined, "Forbidden resource"))).toBe(false)
+  test("no consent is only the API's no-consent code", () => {
+    expect(noConsent(new ChatError(403, "x", undefined, NO_PREVIEW_CONSENT_CODE))).toBe(true)
+    expect(noConsent(new ChatError(403, "x", undefined, "another_code"))).toBe(false)
     expect(noConsent(new ChatError(403, "x"))).toBe(false)
-    expect(noConsent(new ChatError(400, "x", undefined, NO_PREVIEW_CONSENT_TEXT))).toBe(false)
-    expect(noConsent(new Error(NO_PREVIEW_CONSENT_TEXT))).toBe(false)
+    expect(noConsent(new ChatError(400, "x", undefined, NO_PREVIEW_CONSENT_CODE))).toBe(false)
+    expect(noConsent(new Error(NO_PREVIEW_CONSENT_CODE))).toBe(false)
   })
 
   test("journal grammar", async () => {
@@ -566,8 +622,7 @@ describe("stage event rules", () => {
     const long = "가".repeat(4_001)
     expect([...eventRequest({ seq: 1, kind: "brief", text: long }, {}).text!].length).toBe(4_000)
     expect(eventRequest({ seq: 1, kind: "brief", text: "😀".repeat(4_000) }, {}).text).toBe("😀".repeat(4_000))
-    expect([...eventRequest(line({}), { note: "n".repeat(201) }).note!].length).toBe(200)
-    expect(eventRequest(line({}), { note: "n".repeat(200) }).note).toBe("n".repeat(200))
+    expect(eventRequest(line({}), { noteCode: "preview_refused" }).noteCode).toBe("preview_refused")
     expect(eventRequest({ seq: 1, kind: "brief", text: 5 }, {})).toEqual({ seq: 1, kind: "brief" })
     expect(eventRequest({ seq: 2, kind: "review", verdict: "ok", gate: "met", ai: 0, q: "A", notes: "N" }, {}).text).toBe(
       "verdict: ok · gate: met · ai: 0 · q: A\nN",
@@ -575,7 +630,10 @@ describe("stage event rules", () => {
   })
 
   /** sendEvents over a fake E10 that answers each seq as `answer` says; the saved cursors. */
-  const send = async (count: number, answer: (seq: number) => "ok" | number) => {
+  const send = async (
+    count: number,
+    answer: (seq: number) => "ok" | number | { readonly status: number; readonly expectedSeq?: number },
+  ) => {
     const run = await folder()
     await writeRun(
       run,
@@ -592,7 +650,10 @@ describe("stage event rules", () => {
       event: async (_a, body) => {
         called.push(body.seq)
         const out = answer(body.seq)
-        if (out !== "ok") throw new ChatError(out, `events: ${out}`)
+        if (out !== "ok") {
+          if (typeof out === "number") throw new ChatError(out, `events: ${out}`)
+          throw new ChatError(out.status, `events: ${out.status}`, undefined, undefined, out.expectedSeq)
+        }
         return { duplicate: false, version: 1 }
       },
       save: async (n) => void saved.push(n),
@@ -609,14 +670,18 @@ describe("stage event rules", () => {
     expect(saved).toEqual([1])
   })
 
-  test("a 409 without a run-state code skips the seq the server holds; a 422 stops the pass", async () => {
+  test("a 409 without a run-state code skips the seq; a gap waits; another 422 is not retried", async () => {
     const skipped = await send(3, (seq) => (seq === 2 ? 409 : "ok"))
     expect(await skipped.result).toBe(3)
     expect(skipped.saved).toEqual([1, 2, 3])
-    const gap = await send(3, (seq) => (seq === 2 ? 422 : "ok"))
+    const gap = await send(3, (seq) => (seq === 2 ? { status: 422, expectedSeq: 2 } : "ok"))
     expect(await gap.result).toBe(1)
     expect(gap.called).toEqual([1, 2])
     expect(gap.saved).toEqual([1])
+    const refused = await send(3, (seq) => (seq === 2 ? 422 : "ok"))
+    await expect(refused.result).rejects.toMatchObject({ status: 422, expectedSeq: undefined })
+    expect(refused.called).toEqual([1, 2])
+    expect(refused.saved).toEqual([1])
   })
 
   test("at most 200 events per run", async () => {
@@ -668,12 +733,12 @@ describe("stage event rules", () => {
     }
   })
 
-  test("a 403 keeps its body message", async () => {
+  test("an error keeps its stable body code and 422 expected sequence", async () => {
     const replies = [
-      Response.json({ statusCode: 403, message: NO_PREVIEW_CONSENT_TEXT, error: "Forbidden" }, { status: 403 }),
-      Response.json({ message: "Forbidden resource" }, { status: 403 }),
-      Response.json({ message: ["a"] }, { status: 403 }),
-      new Response("no", { status: 403 }),
+      Response.json({ statusCode: 403, code: NO_PREVIEW_CONSENT_CODE, message: "copy may change" }, { status: 403 }),
+      Response.json({ code: "another_code", message: "Forbidden resource" }, { status: 403 }),
+      Response.json({ statusCode: 422, message: "out of order", expectedSeq: 2 }, { status: 422 }),
+      Response.json({ message: "not preview" }, { status: 422 }),
     ]
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => replies.shift()! })
     try {
@@ -681,13 +746,14 @@ describe("stage event rules", () => {
       app.set("token", Date.now() + 3_600_000)
       const store = { get: async () => undefined, set: async () => undefined, delete: async () => undefined }
       const api = new ChatApi(`http://127.0.0.1:${server.port}`, new AccessTokens("http://127.0.0.1:1", store, app))
-      const errors: unknown[] = []
-      for (let i = 0; i < 4; i++) errors.push(await api.executorEvent(auth, { seq: 1, kind: "brief" }).catch((e) => e))
-      expect(errors.map((error) => [(error as ChatError).status, (error as ChatError).refusal])).toEqual([
-        [403, NO_PREVIEW_CONSENT_TEXT],
-        [403, "Forbidden resource"],
-        [403, undefined],
-        [403, undefined],
+      const errors: ChatError[] = []
+      for (let i = 0; i < 4; i++)
+        errors.push((await api.executorEvent(auth, { seq: 1, kind: "brief" }).catch((e) => e)) as ChatError)
+      expect(errors.map((error) => [error.status, error.code, error.expectedSeq])).toEqual([
+        [403, NO_PREVIEW_CONSENT_CODE, undefined],
+        [403, "another_code", undefined],
+        [422, undefined, 2],
+        [422, undefined, undefined],
       ])
       expect(errors.map(noConsent)).toEqual([true, false, false, false])
     } finally {

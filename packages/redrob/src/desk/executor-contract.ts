@@ -137,6 +137,14 @@ export type BeatConflict = {
   readonly leaseUntil?: string | null
 }
 
+export type UploadFile = {
+  readonly name: string
+  readonly bytes: Uint8Array
+  readonly engineAttachmentId: string
+  /** E8 form field; absent = `result`. */
+  readonly purpose?: UploadPurpose
+}
+
 export type UploadResult = { readonly attachmentId: string; readonly duplicate: boolean; readonly version: number }
 
 export type FinishRequest = {
@@ -164,19 +172,9 @@ export type ExecutorChatApi = {
   readonly executorClaim: (runId: string, body: ClaimRequest, secret?: string) => Promise<ClaimResult>
   readonly executorInputUrl: (auth: ExecutorAuth, attachmentId: string) => Promise<{ url: string; expiresIn: number }>
   readonly executorProgress: (auth: ExecutorAuth, body: ProgressRequest) => Promise<Beat>
-  readonly executorUpload: (
-    auth: ExecutorAuth,
-    file: {
-      readonly name: string
-      readonly bytes: Uint8Array
-      readonly engineAttachmentId: string
-      /** E8 form field; absent = `result`. */
-      readonly purpose?: UploadPurpose
-    },
-  ) => Promise<UploadResult>
+  readonly executorUpload: (auth: ExecutorAuth, file: UploadFile) => Promise<UploadResult>
   readonly executorFinish: (auth: ExecutorAuth, body: FinishRequest) => Promise<void>
-  /** E10 (SPEC-WAVE-C C3); optional until T3 implements it on ChatApi. */
-  readonly executorEvent?: (auth: ExecutorAuth, body: EventRequest) => Promise<EventResult>
+  readonly executorEvent: (auth: ExecutorAuth, body: EventRequest) => Promise<EventResult>
 }
 
 // ------------------------------------------------------------------ stage events (SPEC-WAVE-C C3)
@@ -200,8 +198,8 @@ export const PREVIEW_LIMITS = {
   maxNote: 200,
 } as const
 
-/** The Chat API's 403 body `message` when the run's card gave no preview consent (executor-runs.service.ts). */
-export const NO_PREVIEW_CONSENT_TEXT = "This run was not allowed to show previews"
+/** Stable 403 body code when the run's card gave no preview consent. */
+export const NO_PREVIEW_CONSENT_CODE = "no_preview_consent"
 
 /** Runner state and journal files under the run folder. */
 export const RUNNER_STATE_FILE = ".run/state.json"
@@ -210,6 +208,8 @@ export const RUNNER_EVENTS_FILE = ".run/events.jsonl"
 export const EVENT_TAIL_MS = 5_000
 
 /** E10 body besides ExecutorAuth. */
+export type PreviewNoteCode = "preview_refused" | "preview_too_large"
+
 export type EventRequest = {
   readonly seq: number
   readonly kind: EventKind
@@ -218,6 +218,8 @@ export type EventRequest = {
   readonly pages?: number
   readonly text?: string
   readonly note?: string
+  /** Stable localization key; prose stays in engine logs. */
+  readonly noteCode?: PreviewNoteCode
   readonly attachmentId?: string
 }
 

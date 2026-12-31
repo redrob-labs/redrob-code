@@ -9,7 +9,7 @@ import { lstat, open, realpath } from "node:fs/promises"
 import path from "node:path"
 import { ChatError } from "./auth"
 import {
-  NO_PREVIEW_CONSENT_TEXT,
+  NO_PREVIEW_CONSENT_CODE,
   PREVIEW_LIMITS,
   RUNNER_EVENTS_FILE,
   RUNNER_STATE_FILE,
@@ -17,16 +17,14 @@ import {
   type EventRequest,
   type EventResult,
   type ExecutorAuth,
-  type ExecutorChatApi,
+  type PreviewNoteCode,
+  type UploadFile,
   type UploadResult,
 } from "./executor-contract"
 
-/** A file for E8 as the contract takes it. */
-export type UploadFile = Parameters<ExecutorChatApi["executorUpload"]>[1]
-
 /** The API's answer when the run's card gave no preview consent: no more stage events for the run. */
 export const noConsent = (error: unknown) =>
-  error instanceof ChatError && error.status === 403 && error.refusal === NO_PREVIEW_CONSENT_TEXT
+  error instanceof ChatError && error.status === 403 && error.code === NO_PREVIEW_CONSENT_CODE
 
 /** Runs `job` after every job queued before it, settled or not. */
 export type Queue = <T>(job: () => Promise<T>) => Promise<T>
@@ -48,7 +46,37 @@ const JOURNAL_MAX = 4 * 1024 * 1024
 /** smallint columns on the API side. */
 const SMALL_MAX = 32_767
 
-const same = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b)
+export const same = (a: string, b: string) =>
+  process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
+
+/** What a file's first bytes say it is, for the formats the executor accepts. */
+export function sniff(head: Uint8Array): string | undefined {
+  const starts = (...bytes: number[]) => bytes.every((b, i) => head[i] === b)
+  const ascii = (at: number, text: string) => [...text].every((c, i) => head[at + i] === c.charCodeAt(0))
+  if (ascii(0, "%PDF-")) return "pdf"
+  if (starts(0x50, 0x4b, 0x03, 0x04)) return "zip"
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png"
+  if (starts(0xff, 0xd8, 0xff)) return "jpeg"
+  if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return "gif"
+  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "webp"
+  return undefined
+}
+
+/** A regular file's bytes through one handle; undefined when it exceeds `max`. */
+export async function readCapped(file: string, max: number): Promise<Uint8Array | undefined> {
+  const handle = await open(file, "r")
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new Error("not a regular file")
+    if (info.size > max) return undefined
+    const bytes = new Uint8Array(info.size)
+    const { bytesRead } = await handle.read(bytes, 0, info.size, 0)
+    return bytes.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+}
+
 const inside = (root: string, file: string) => {
   const relative = path.relative(root, file)
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)
@@ -92,32 +120,12 @@ export async function readRunFile(
 ): Promise<Uint8Array | { refused: string }> {
   const file = await runFile(folder, relative)
   if (typeof file !== "string") return file
-  const handle = await open(file, "r").catch(() => undefined)
-  if (!handle) return { refused: "missing" }
-  let bytes: Uint8Array
-  try {
-    const info = await handle.stat()
-    if (!info.isFile()) return { refused: "not a regular file" }
-    if (info.size > max) return { refused: "too large" }
-    bytes = new Uint8Array(info.size)
-    const { bytesRead } = await handle.read(bytes, 0, info.size, 0)
-    bytes = bytes.subarray(0, bytesRead)
-  } finally {
-    await handle.close()
-  }
+  const bytes = await readCapped(file, max).catch(() => null)
+  if (bytes === undefined) return { refused: "too large" }
+  if (bytes === null) return { refused: "missing" }
   // A component swapped for a link while the file was open.
   const again = await runFile(folder, relative)
   return typeof again === "string" && same(again, file) ? bytes : { refused: "the run folder changed" }
-}
-
-/** The image type by magic bytes, for the preview types the API takes. */
-function imageType(head: Uint8Array): string | undefined {
-  const starts = (...bytes: number[]) => bytes.every((b, i) => head[i] === b)
-  const ascii = (at: number, text: string) => [...text].every((c, i) => head[at + i] === c.charCodeAt(0))
-  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png"
-  if (starts(0xff, 0xd8, 0xff)) return "jpeg"
-  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "webp"
-  return undefined
 }
 
 /** The runner's stage and counts for a beat; empty when there is no readable state yet. */
@@ -189,7 +197,7 @@ function eventText(line: Line): string | undefined {
 /** PURE. The E10 body of a journal line. */
 export function eventRequest(
   line: Line,
-  extra: { readonly attachmentId?: string; readonly note?: string },
+  extra: { readonly attachmentId?: string; readonly noteCode?: PreviewNoteCode },
 ): EventRequest {
   const numbers = { pass: small(line.pass), page: small(line.page), pages: small(line.pages) }
   const text = eventText(line)
@@ -198,7 +206,7 @@ export function eventRequest(
     kind: line.kind,
     ...Object.fromEntries(Object.entries(numbers).filter(([, n]) => n !== undefined)),
     ...(text ? { text: clip(text, PREVIEW_LIMITS.maxText) } : {}),
-    ...(extra.note ? { note: clip(extra.note, PREVIEW_LIMITS.maxNote) } : {}),
+    ...(extra.noteCode ? { noteCode: extra.noteCode } : {}),
     ...(extra.attachmentId ? { attachmentId: extra.attachmentId } : {}),
   }
 }
@@ -207,7 +215,7 @@ export function eventRequest(
 export async function previewOf(folder: string, line: Line): Promise<UploadFile | { refused: string }> {
   const bytes = await readRunFile(folder, line.file, PREVIEW_LIMITS.maxPreviewBytes)
   if (!(bytes instanceof Uint8Array)) return bytes
-  if (!imageType(bytes.subarray(0, 16))) return { refused: "not a PNG, JPEG or WebP image" }
+  if (!["png", "jpeg", "webp"].includes(sniff(bytes.subarray(0, 16)) ?? "")) return { refused: "not a PNG, JPEG or WebP image" }
   if (typeof line.sha256 === "string" && createHash("sha256").update(bytes).digest("hex") !== line.sha256.toLowerCase())
     return { refused: "the image changed since the runner wrote it" }
   return {
@@ -250,25 +258,33 @@ export async function sendEvents(input: {
   for (const line of await journal(input.folder, sent)) {
     if (input.stopped() || line.seq > PREVIEW_LIMITS.maxEvents) break
     let attachmentId: string | undefined
-    let note: string | undefined
+    let noteCode: PreviewNoteCode | undefined
     if (line.kind === "page" && line.file !== undefined) {
       const file = await previewOf(input.folder, line)
-      if ("refused" in file) note = `preview not sent: ${file.refused}`
-      else
+      if ("refused" in file) {
+        noteCode = file.refused === "too large" ? "preview_too_large" : "preview_refused"
+        input.warn(`executor: preview ${line.seq} not sent: ${file.refused}`)
+      } else
         try {
           attachmentId = (await input.call((auth) => input.upload(auth, file))).attachmentId
         } catch (error) {
           if (!refusedUpload(error)) throw error
-          note = `preview not sent: the server refused it (${(error as ChatError).status})`
+          noteCode = "preview_refused"
+          input.warn(`executor: preview ${line.seq} not sent: server refused it (${(error as ChatError).status})`)
         }
     }
     try {
-      await input.call((auth) => input.event(auth, eventRequest(line, { attachmentId, note })))
+      await input.call((auth) => input.event(auth, eventRequest(line, { attachmentId, noteCode })))
     } catch (error) {
-      // 422: the server expects an earlier seq; nothing later can land, so stop until the next pass.
+      // A gap keeps the cursor so the missing seq can land on a later pass. Other 422 refusals
+      // would repeat forever, so the caller stops stage events for this run.
       if (error instanceof ChatError && error.status === 422) {
-        input.warn(`executor: stage event ${line.seq} is out of order`)
-        break
+        if (error.expectedSeq !== undefined) {
+          input.warn(`executor: stage event ${line.seq} is out of order (expected ${error.expectedSeq})`)
+          break
+        }
+        input.warn(`executor: stage event ${line.seq} was refused (422)`)
+        throw error
       }
       // A 400 stored nothing, so every later seq would be a gap: keep the cursor and let the caller stop events.
       if (error instanceof ChatError && error.status === 400) {
