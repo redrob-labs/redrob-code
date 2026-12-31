@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { AccessTokens, AppToken, ChatApi } from "../../src/desk/auth"
+import { AccessTokens, AppToken, ChatApi, ChatError } from "../../src/desk/auth"
 import { ExecutorRunner, executorPath, type ExecutorDaemon, type InstalledPackage } from "../../src/desk/executor"
 import type {
   ClaimResult,
@@ -221,7 +221,6 @@ describe("runner stage events", () => {
         return sendEvents({
           folder,
           sent,
-          previews: true,
           call: (job) =>
             queue(async () => {
               const out = await job(auth)
@@ -320,6 +319,8 @@ describe("runner stage events", () => {
       await runOnce(
         server.chat,
         daemon({
+          looks: 4,
+          onCreate: (folder) => writeRun(folder, ".run/state.json", JSON.stringify({ stage: "build", counts: { pages: 3 } })),
           onPrompt: async (folder) => {
             await writeRun(folder, "png/p01.png", PNG)
             await writeRun(
@@ -328,18 +329,61 @@ describe("runner stage events", () => {
               lines(
                 { seq: 1, kind: "brief", text: "Quarterly report for ACME, from the files on this PC" },
                 { seq: 2, kind: "page", pass: 1, page: 1, pages: 3, file: "png/p01.png", sha256: hex(PNG) },
-                { seq: 3, kind: "review", pass: 1, verdict: "ok", ai: 0, q: "A", gate: "met", notes: "Fine." },
               ),
             )
           },
         }),
+        3,
       )
+      // No E8 preview and no E10 at all; beats still carry the runner's stage and counts.
       expect(server.uploads).toEqual([])
-      expect(server.events).toEqual([
-        { seq: 1, kind: "brief" },
-        { seq: 2, kind: "page", pass: 1, page: 1, pages: 3 },
-        { seq: 3, kind: "review", pass: 1 },
-      ])
+      expect(server.events).toEqual([])
+      expect(server.calls.some((call) => call.startsWith("event") || call.startsWith("upload"))).toBe(false)
+      expect(server.progress[0]).toMatchObject({ stage: "build", counts: { pages: 3 } })
+      expect(server.finishes).toMatchObject([{ status: "done" }])
+      await rm(executorPath(), { force: true })
+    }
+  })
+
+  test("a no-consent refusal stops stage events without failing the run", async () => {
+    await machine()
+    for (const refused of ["upload", "event"] as const) {
+      const server = fakeChat(claim(true))
+      const consent = () => new ChatError(403, "NO_PREVIEW_CONSENT")
+      const upload = server.chat.executorUpload
+      const event = server.chat.executorEvent
+      server.chat.executorUpload = async (auth, file) => {
+        server.calls.push(`upload ${file.engineAttachmentId}`)
+        if (refused === "upload") throw consent()
+        return upload(auth, file)
+      }
+      server.chat.executorEvent = async (auth, body) => {
+        server.calls.push(`event ${body.seq}`)
+        if (refused === "event") throw consent()
+        return event(auth, body)
+      }
+      await runOnce(
+        server.chat,
+        daemon({
+          looks: 6,
+          onPrompt: async (folder) => {
+            await writeRun(folder, "png/p01.png", PNG)
+            await writeRun(
+              folder,
+              ".run/events.jsonl",
+              lines(
+                { seq: 1, kind: "page", pass: 1, page: 1, pages: 2, file: "png/p01.png", sha256: hex(PNG) },
+                { seq: 2, kind: "brief", text: "Brief" },
+              ),
+            )
+          },
+        }),
+        3,
+      )
+      // One refused call, then nothing more for the run's events across later tail passes; the run finishes.
+      const tried = server.calls.filter((call) => call.startsWith("upload") || call.startsWith("event"))
+      expect(tried).toEqual(refused === "upload" ? ["upload preview:1"] : ["upload preview:1", "upload preview:1", "event 1"])
+      expect(server.finishes).toMatchObject([{ status: "done" }])
       await rm(executorPath(), { force: true })
     }
   })

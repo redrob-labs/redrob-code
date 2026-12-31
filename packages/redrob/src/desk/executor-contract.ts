@@ -166,7 +166,13 @@ export type ExecutorChatApi = {
   readonly executorProgress: (auth: ExecutorAuth, body: ProgressRequest) => Promise<Beat>
   readonly executorUpload: (
     auth: ExecutorAuth,
-    file: { readonly name: string; readonly bytes: Uint8Array; readonly engineAttachmentId: string },
+    file: {
+      readonly name: string
+      readonly bytes: Uint8Array
+      readonly engineAttachmentId: string
+      /** E8 form field; absent = `result`. */
+      readonly purpose?: UploadPurpose
+    },
   ) => Promise<UploadResult>
   readonly executorFinish: (auth: ExecutorAuth, body: FinishRequest) => Promise<void>
   /** E10 (SPEC-WAVE-C C3); optional until T3 implements it on ChatApi. */

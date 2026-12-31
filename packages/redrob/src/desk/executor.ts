@@ -19,7 +19,7 @@ import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
-import { runnerState, sendEvents, serial, type Queue, type UploadFile } from "./run-events"
+import { noConsent, runnerState, sendEvents, serial, type Queue } from "./run-events"
 import {
   BEAT_INTERVAL_MS,
   EVENT_TAIL_MS,
@@ -63,10 +63,6 @@ const OMITTED_NAME_MAX = 200
 const UPLOAD_TRIES = 3
 
 export type ExecutorDaemon = Pick<DaemonApi, "raw">
-/** The Chat calls the runner makes; E8 also takes a preview `purpose` (SPEC-WAVE-C C3). */
-export type RunnerChatApi = Omit<ExecutorChatApi, "executorUpload"> & {
-  readonly executorUpload: (auth: ExecutorAuth, file: UploadFile) => Promise<UploadResult>
-}
 /** A journal entry plus the last stage event E10 took (SPEC-WAVE-C C3 `events.sent`). */
 type JournalEntry = ExecutorJournalEntry & { readonly events?: { readonly sent: number } }
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
@@ -427,7 +423,7 @@ type Running = {
   timer?: ReturnType<typeof setInterval>
   /** Every Chat call of the run (E7, E8, E10, E9), one at a time. */
   queue: Queue
-  /** The card's consent covered previews. */
+  /** The card's consent covered previews; false (or a 403 later) means no stage events or previews at all. */
   previews: boolean
   /** The last stage event E10 took. */
   sent: number
@@ -454,7 +450,7 @@ export class ExecutorRunner {
   private readonly installed: (skill: string) => Promise<InstalledPackage | undefined>
 
   constructor(
-    private readonly chat: RunnerChatApi,
+    private readonly chat: ExecutorChatApi,
     private readonly daemon: ExecutorDaemon,
     private readonly log: Logger,
     private readonly options: ExecutorOptions = {},
@@ -823,12 +819,11 @@ export class ExecutorRunner {
 
   private async sendEvents(state: Running): Promise<void> {
     const event = this.chat.executorEvent?.bind(this.chat)
-    if (!event || !state.folder || state.ending || state.closed) return
+    if (!event || !state.folder || !state.previews || state.ending || state.closed) return
     try {
       await sendEvents({
         folder: state.folder,
         sent: state.sent,
-        previews: state.previews,
         call: (job) => this.call(state, job),
         upload: (auth, file) => this.chat.executorUpload(auth, file),
         event,
@@ -840,7 +835,11 @@ export class ExecutorRunner {
         warn: (line) => this.log.warn(line),
       })
     } catch (error) {
-      this.conflict(state, error)
+      // No consent on the server's side: stop sending events; the run itself goes on.
+      if (noConsent(error)) {
+        state.previews = false
+        this.log.warn(`executor: run ${state.auth.runId} has no preview consent; stage events stopped`)
+      } else this.conflict(state, error)
     }
   }
 

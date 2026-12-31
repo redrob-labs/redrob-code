@@ -16,17 +16,15 @@ import {
   type EventRequest,
   type EventResult,
   type ExecutorAuth,
-  type UploadPurpose,
+  type ExecutorChatApi,
   type UploadResult,
 } from "./executor-contract"
 
-/** A file for E8; `purpose` absent = result. */
-export type UploadFile = {
-  readonly name: string
-  readonly bytes: Uint8Array
-  readonly engineAttachmentId: string
-  readonly purpose?: UploadPurpose
-}
+/** A file for E8 as the contract takes it. */
+export type UploadFile = Parameters<ExecutorChatApi["executorUpload"]>[1]
+
+/** The API's answer when the run's card gave no preview consent: no more stage events for the run. */
+export const noConsent = (error: unknown) => error instanceof ChatError && error.status === 403
 
 /** Runs `job` after every job queued before it, settled or not. */
 export type Queue = <T>(job: () => Promise<T>) => Promise<T>
@@ -186,20 +184,20 @@ function eventText(line: Line): string | undefined {
   return [head, notes].filter(Boolean).join("\n") || undefined
 }
 
-/** PURE. The E10 body of a journal line; without consent it carries no text, note or file. */
+/** PURE. The E10 body of a journal line. */
 export function eventRequest(
   line: Line,
-  extra: { readonly previews: boolean; readonly attachmentId?: string; readonly note?: string },
+  extra: { readonly attachmentId?: string; readonly note?: string },
 ): EventRequest {
   const numbers = { pass: small(line.pass), page: small(line.page), pages: small(line.pages) }
-  const text = extra.previews ? eventText(line) : undefined
+  const text = eventText(line)
   return {
     seq: line.seq,
     kind: line.kind,
     ...Object.fromEntries(Object.entries(numbers).filter(([, n]) => n !== undefined)),
     ...(text ? { text: clip(text, PREVIEW_LIMITS.maxText) } : {}),
-    ...(extra.previews && extra.note ? { note: clip(extra.note, PREVIEW_LIMITS.maxNote) } : {}),
-    ...(extra.previews && extra.attachmentId ? { attachmentId: extra.attachmentId } : {}),
+    ...(extra.note ? { note: clip(extra.note, PREVIEW_LIMITS.maxNote) } : {}),
+    ...(extra.attachmentId ? { attachmentId: extra.attachmentId } : {}),
   }
 }
 
@@ -227,17 +225,18 @@ const refusedUpload = (error: unknown) =>
   error.status >= 400 &&
   error.status < 500 &&
   ![401, 404, 429].includes(error.status) &&
+  !noConsent(error) &&
   !(error.status === 409 && error.conflict)
 
 /**
  * Sends the journal lines after `sent`, one at a time, each saved once E10 took it. A lost answer, a moved
  * version or a refused key throws (the caller applies it; the next pass sends the line again, which E8 and
- * E10 answer as duplicates). Returns the last seq sent.
+ * E10 answer as duplicates); so does a 403 (no preview consent), which the caller treats as the end of events.
+ * Called only for a run whose card gave preview consent. Returns the last seq sent.
  */
 export async function sendEvents(input: {
   readonly folder: string
   readonly sent: number
-  readonly previews: boolean
   readonly call: Call
   readonly upload: (auth: ExecutorAuth, file: UploadFile) => Promise<UploadResult>
   readonly event: (auth: ExecutorAuth, body: EventRequest) => Promise<EventResult>
@@ -250,7 +249,7 @@ export async function sendEvents(input: {
     if (input.stopped() || line.seq > PREVIEW_LIMITS.maxEvents) break
     let attachmentId: string | undefined
     let note: string | undefined
-    if (input.previews && line.kind === "page" && line.file !== undefined) {
+    if (line.kind === "page" && line.file !== undefined) {
       const file = await previewOf(input.folder, line)
       if ("refused" in file) note = `preview not sent: ${file.refused}`
       else
@@ -262,7 +261,7 @@ export async function sendEvents(input: {
         }
     }
     try {
-      await input.call((auth) => input.event(auth, eventRequest(line, { previews: input.previews, attachmentId, note })))
+      await input.call((auth) => input.event(auth, eventRequest(line, { attachmentId, note })))
     } catch (error) {
       // 422: the server expects an earlier seq; nothing later can land, so stop until the next pass.
       if (error instanceof ChatError && error.status === 422) {
