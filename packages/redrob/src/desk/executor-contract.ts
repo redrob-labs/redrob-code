@@ -196,8 +196,8 @@ export const PREVIEW_LIMITS = {
 /** Runner state and journal files under the run folder. */
 export const RUNNER_STATE_FILE = ".run/state.json"
 export const RUNNER_EVENTS_FILE = ".run/events.jsonl"
-/** Interval at which the engine tails the runner journal. */
-export const EVENT_TAIL_MS = 5_000
+/** Interval at which the engine tails the runner journal (a local file read; Chat calls only for new lines). */
+export const EVENT_TAIL_MS = 1_000
 
 /** E10 body besides ExecutorAuth. */
 export type PreviewNoteCode = "preview_refused" | "preview_too_large"
