@@ -49,7 +49,15 @@ function install(root: string, files: Record<string, string>) {
 }
 
 const scopeFor = (sessionId: string, root: string) =>
-  RunScope.fromPackage({ sessionId, skill: SKILL, version: VERSION, digest: DIGEST, root, entries: [ENTRY] })
+  RunScope.fromPackage({
+    sessionId,
+    skill: SKILL,
+    version: VERSION,
+    digest: DIGEST,
+    root,
+    entries: [ENTRY],
+    maxScriptRuns: 60,
+  })
 
 const sessions: string[] = []
 afterEach(() => {
@@ -184,6 +192,9 @@ describe("RunScope", () => {
       { path: ENTRY, sha256: RunScope.sha256(Buffer.from(changed)) },
     ]
     write(root, ".redrob-package.json", JSON.stringify({ schema: 1, name: SKILL, version: VERSION, files: rows }))
+    const record: Record<string, string> = {}
+    for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
+    write(root, ".redrob-install.json", JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
     expect(scopeFor(sessionId, root)).toBeUndefined()
   })
 
@@ -215,7 +226,7 @@ describe("RunScope", () => {
     })
     MobileProfile.mark(sessionID, "edits")
     expect(MobileProfile.grant(sessionID, folder)).toBe(true)
-    RunScope.set({ ...scopeFor(sessionID, root)!, maxScriptRuns: 60 })
+    RunScope.set(scopeFor(sessionID, root)!)
     MobileProfile.skillState(sessionID).loaded.add(SKILL)
 
     const decisions: Array<{ action: string; effect: string }> = []
@@ -302,10 +313,18 @@ describe("RunScope", () => {
     MobileProfile.skillState(sessionID).runs = 0
     await run("call-changed")
     fs.writeFileSync(path.join(root, ENTRY), original)
+    // The cap is the run's own limit from the claim, not a fixed 60: with 3, call 3 runs and call 4 asks.
+    RunScope.set({ ...scopeFor(sessionID, root)!, maxScriptRuns: 3 })
+    MobileProfile.skillState(sessionID).runs = 2
+    await run("call-three")
+    MobileProfile.skillState(sessionID).runs = 3
+    await run("call-four")
     expect(decisions).toEqual([
       { action: "run_skill_script", effect: "allow" },
       { action: "run_skill_script", effect: "allow" },
       { action: "run_skill_script", effect: "ask" },
+      { action: "run_skill_script", effect: "ask" },
+      { action: "run_skill_script", effect: "allow" },
       { action: "run_skill_script", effect: "ask" },
     ])
     // A separate shell call in the same session still asks, as do the installer and another tool.

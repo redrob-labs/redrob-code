@@ -202,6 +202,20 @@ describe("desk executor", () => {
     await wakeAndSettle(await runner(movedCancel.chat, fakeDaemon(movedCancel.calls)))
     expect(movedCancel.calls).toEqual(["claim", "create", "beat working v3", "interrupt ses_run", "finish cancelled"])
 
+    // A moved version whose run is already final (the sweep failed it) also ends the run in this beat.
+    const movedFinal = fakeChat([
+      new ChatError(409, "moved", {
+        statusCode: 409,
+        code: "moved",
+        message: "moved",
+        status: "failed",
+        version: 6,
+        cancelRequested: false,
+      }),
+    ])
+    await wakeAndSettle(await runner(movedFinal.chat, fakeDaemon(movedFinal.calls)))
+    expect(movedFinal.calls).toEqual(["claim", "create", "beat working v3", "interrupt ses_run", "finish cancelled"])
+
     // 401 (the run key refused): interrupt, stop beating, no finish; the sweep closes the message.
     const unauthorized = fakeChat([running(4), new ChatError(401, "run key")])
     await wakeAndSettle(await runner(unauthorized.chat, fakeDaemon(unauthorized.calls)))
@@ -373,6 +387,28 @@ describe("desk executor results", () => {
       { version: 8, id: "eng_1" },
     ])
     expect(server.finishes).toEqual([{ completionVersion: 1, status: "done", text: "Done.", files: ["att_1"] }])
+    await rm(out.dir, { recursive: true, force: true })
+  })
+
+  test("a moved upload answer that carries a cancel is not sent again", async () => {
+    await machine()
+    const out = await withFile(10)
+    const server = fakeChat()
+    let uploads = 0
+    server.chat.executorUpload = async () => {
+      uploads += 1
+      throw new ChatError(409, "moved", {
+        statusCode: 409,
+        code: "moved",
+        message: "moved",
+        status: "running",
+        version: 8,
+        cancelRequested: true,
+      })
+    }
+    await wakeAndSettle(await results(server.chat, server.calls, announce(out.file)))
+    expect(uploads).toBe(1)
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "cancelled" }])
     await rm(out.dir, { recursive: true, force: true })
   })
 

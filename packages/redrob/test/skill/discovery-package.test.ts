@@ -152,6 +152,7 @@ describe("Discovery.pull with packages", () => {
       // The install record sits in the engine's data folder, never inside the package folder.
       const record = JSON.parse(yield* text(RunScope.recordPath("pkg-happy", state.get("pkg-happy")!.digest!)))
       expect(Object.keys(record.files).sort()).toEqual([".redrob-cert.json", ".redrob-package.json", ".redrob-version"])
+      expect(yield* exists(path.join(root, ".redrob-install.json"))).toBe(false)
       expect(hits.zip.get("pkg-happy")).toBe(1)
       expect(hits.file.get("pkg-happy")).toBeUndefined()
       state.delete("pkg-happy")

@@ -838,6 +838,8 @@ export class ExecutorRunner {
             if (!(moved || lost) || attempt >= UPLOAD_TRIES || state.ending) throw error
             if (moved) this.conflict(state, error)
             else await Bun.sleep(this.pollMs * attempt)
+            // A moved answer can carry the user's cancel: send nothing more for a cancelled run.
+            if (state.ending) throw error
           }
         }
         state.auth = { ...state.auth, version: uploaded.version }

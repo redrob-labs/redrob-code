@@ -40,8 +40,8 @@ export type Scope = {
   readonly root: string
   /** Entry points (package-relative, `/` separators) that run without asking. */
   readonly entries: ReadonlySet<string>
-  /** Script calls this run admits; absent only for legacy callers and defaults to 60. */
-  readonly maxScriptRuns?: number
+  /** Script calls this run admits without asking: the run's `limits.maxScriptRuns` from the claim. */
+  readonly maxScriptRuns: number
   /** Package-relative path (NFC, `/`, case-folded on Windows) to SHA-256 hex. */
   readonly files: ReadonlyMap<string, string>
 }
@@ -112,7 +112,7 @@ export function fromPackage(input: {
   readonly digest: string
   readonly root: string
   readonly entries: Iterable<string>
-  readonly maxScriptRuns?: number
+  readonly maxScriptRuns: number
 }): Scope | undefined {
   const install = installFiles(input.skill, input.root, input.digest)
   const raw = read(path.join(input.root, MANIFEST))
