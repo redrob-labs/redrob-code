@@ -9,7 +9,6 @@ import { lstat, open, realpath } from "node:fs/promises"
 import path from "node:path"
 import { ChatError } from "./auth"
 import {
-  NO_PREVIEW_CONSENT_CODE,
   PREVIEW_LIMITS,
   RUNNER_EVENTS_FILE,
   RUNNER_STATE_FILE,
@@ -21,10 +20,6 @@ import {
   type UploadFile,
   type UploadResult,
 } from "./executor-contract"
-
-/** The API's answer when the run's card gave no preview consent: no more stage events for the run. */
-export const noConsent = (error: unknown) =>
-  error instanceof ChatError && error.status === 403 && error.code === NO_PREVIEW_CONSENT_CODE
 
 /** Runs `job` after every job queued before it, settled or not. */
 export type Queue = <T>(job: () => Promise<T>) => Promise<T>
@@ -234,15 +229,14 @@ const refusedUpload = (error: unknown) =>
   error instanceof ChatError &&
   error.status >= 400 &&
   error.status < 500 &&
-  ![401, 403, 404, 429].includes(error.status) &&
+  ![401, 404, 429].includes(error.status) &&
   !(error.status === 409 && error.conflict)
 
 /**
  * Sends the journal lines after `sent`, one at a time, each saved once E10 took it. A lost answer, a moved
  * version or a refused key throws (the caller applies it; the next pass sends the line again, which E8 and
- * E10 answer as duplicates); so do a 403 and a refused event (400 or a non-gap 422), which the caller
- * treats as the end of events for the run.
- * Called only for a run whose card gave preview consent. Returns the last seq sent.
+ * E10 answer as duplicates); so does a refused event (400 or a non-gap 422), which the caller treats as
+ * the end of events for the run. Returns the last seq sent.
  */
 export async function sendEvents(input: {
   readonly folder: string

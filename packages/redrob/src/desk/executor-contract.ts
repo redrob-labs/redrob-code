@@ -87,8 +87,6 @@ export type ClaimResult = {
   readonly packageDigest: string
   readonly grantAccepted: boolean
   readonly limits: RunLimits
-  /** SPEC-WAVE-C C3: the card's consent covered previews; absent on an old API = false. */
-  readonly previewsAllowed?: boolean
 }
 
 export type ClaimRequest = {
@@ -194,9 +192,6 @@ export const PREVIEW_LIMITS = {
   maxEvents: 200,
   maxText: 4_000,
 } as const
-
-/** Stable 403 body code when the run's card gave no preview consent. */
-export const NO_PREVIEW_CONSENT_CODE = "no_preview_consent"
 
 /** Runner state and journal files under the run folder. */
 export const RUNNER_STATE_FILE = ".run/state.json"

@@ -315,8 +315,6 @@ export class ChatError extends Error {
     message: string,
     /** The parsed 409 body of an executor route (`BeatConflictJson`), when it was one. */
     readonly conflict?: BeatConflict,
-    /** Stable machine-readable error code from the response body. */
-    readonly code?: string,
     /** The next sequence the API expects on a 422 gap. */
     readonly expectedSeq?: number,
   ) {
@@ -396,14 +394,12 @@ export class ChatApi {
       response = await send()
     }
     if (!response.ok) {
-      const body = [403, 409, 422].includes(response.status) ? await response.json().catch(() => undefined) : undefined
-      const errorCode = (body as { code?: unknown } | undefined)?.code
+      const body = [409, 422].includes(response.status) ? await response.json().catch(() => undefined) : undefined
       const expectedSeq = (body as { expectedSeq?: unknown } | undefined)?.expectedSeq
       throw new ChatError(
         response.status,
         `${path}: ${response.status}`,
         response.status === 409 ? conflictOf(body) : undefined,
-        typeof errorCode === "string" ? errorCode : undefined,
         response.status === 422 && typeof expectedSeq === "number" && Number.isSafeInteger(expectedSeq)
           ? expectedSeq
           : undefined,

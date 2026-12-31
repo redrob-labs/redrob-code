@@ -19,7 +19,7 @@ import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
-import { noConsent, readCapped, runnerState, same, sendEvents, serial, sniff, type Queue } from "./run-events"
+import { readCapped, runnerState, same, sendEvents, serial, sniff, type Queue } from "./run-events"
 import {
   BEAT_INTERVAL_MS,
   EVENT_TAIL_MS,
@@ -392,8 +392,8 @@ type Running = {
   timer?: ReturnType<typeof setInterval>
   /** Every Chat call of the run (E7, E8, E10, E9), one at a time. */
   queue: Queue
-  /** The card's consent covered previews; false (or a 403 later) means no stage events or previews at all. */
-  previews: boolean
+  /** Stage events still flow; a refused event turns them off for the run. */
+  events: boolean
   /** The last stage event E10 took. */
   sent: number
   tailTimer?: ReturnType<typeof setInterval>
@@ -569,7 +569,7 @@ export class ExecutorRunner {
   }
 
   private async run(claim: ClaimResult, auth: ExecutorAuth, self: Machine): Promise<void> {
-    const state: Running = { auth, seq: 0, queue: serial(), previews: claim.previewsAllowed === true, sent: 0 }
+    const state: Running = { auth, seq: 0, queue: serial(), events: true, sent: 0 }
     let result: Result | undefined
     try {
       result = self.access === "read_only" ? { status: "failed", error: READ_ONLY } : await this.execute(claim, state)
@@ -784,7 +784,7 @@ export class ExecutorRunner {
   }
 
   private async sendEvents(state: Running): Promise<void> {
-    if (!state.folder || !state.previews || state.ending || state.closed) return
+    if (!state.folder || !state.events || state.ending || state.closed) return
     try {
       await sendEvents({
         folder: state.folder,
@@ -799,12 +799,12 @@ export class ExecutorRunner {
         warn: (line) => this.log.warn(line),
       })
     } catch (error) {
-      // A refused event (400) or non-gap 422 would be refused on every pass: stop events too, with the cursor kept.
+      // A refused event (400) or non-gap 422 would be refused on every pass: stop events, with the cursor kept.
       if (
-        noConsent(error) ||
-        (error instanceof ChatError && (error.status === 400 || (error.status === 422 && error.expectedSeq === undefined)))
+        error instanceof ChatError &&
+        (error.status === 400 || (error.status === 422 && error.expectedSeq === undefined))
       ) {
-        state.previews = false
+        state.events = false
         this.log.warn(`executor: run ${state.auth.runId} stage events stopped (${message(error)})`)
       } else this.conflict(state, error)
     }

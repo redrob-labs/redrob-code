@@ -13,8 +13,8 @@ import type {
   ProgressRequest,
   UploadFile,
 } from "../../src/desk/executor-contract"
-import { NO_PREVIEW_CONSENT_CODE, PREVIEW_LIMITS } from "../../src/desk/executor-contract"
-import { eventRequest, journal, noConsent, previewOf, runnerState, sendEvents, serial } from "../../src/desk/run-events"
+import { PREVIEW_LIMITS } from "../../src/desk/executor-contract"
+import { eventRequest, journal, previewOf, runnerState, sendEvents, serial } from "../../src/desk/run-events"
 import { machine, settingsPath } from "../../src/desk/settings"
 import type { Logger } from "../../src/desk/relay"
 
@@ -24,7 +24,7 @@ const DIGEST = "b".repeat(64)
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 1, 2, 3, 4])
 const hex = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
-const claim = (previewsAllowed?: boolean): ClaimResult => ({
+const claim = (): ClaimResult => ({
   id: RUN,
   version: 3,
   status: "claimed",
@@ -35,7 +35,6 @@ const claim = (previewsAllowed?: boolean): ClaimResult => ({
   packageDigest: DIGEST,
   grantAccepted: false,
   limits: { maxFiles: 12, maxFileBytes: 10485760, maxBytes: 62914560, maxScriptRuns: 60, lifetimeMinutes: 60 },
-  ...(previewsAllowed === undefined ? {} : { previewsAllowed }),
 })
 
 const installed: InstalledPackage = { root: tmpdir(), digest: DIGEST, version: "1.0.0" }
@@ -258,7 +257,7 @@ describe("runner stage events", () => {
 
   test("event file rules", async () => {
     await machine()
-    const server = fakeChat(claim(true))
+    const server = fakeChat(claim())
     const outside = await mkdtemp(path.join(tmpdir(), "events-outside-"))
     roots.push(outside)
     await writeFile(path.join(outside, "p.png"), PNG)
@@ -327,85 +326,9 @@ describe("runner stage events", () => {
     expect(server.calls.indexOf("finish done")).toBeGreaterThan(server.calls.indexOf("event 10"))
   })
 
-  test("no consent sends counts only", async () => {
-    await machine()
-    for (const consent of [false, undefined]) {
-      const server = fakeChat(claim(consent))
-      await runOnce(
-        server.chat,
-        daemon({
-          looks: 4,
-          onCreate: (folder) => writeRun(folder, ".run/state.json", JSON.stringify({ stage: "build", counts: { pages: 3 } })),
-          onPrompt: async (folder) => {
-            await writeRun(folder, "png/p01.png", PNG)
-            await writeRun(
-              folder,
-              ".run/events.jsonl",
-              lines(
-                { seq: 1, kind: "brief", text: "Quarterly report for ACME, from the files on this PC" },
-                { seq: 2, kind: "page", pass: 1, page: 1, pages: 3, file: "png/p01.png", sha256: hex(PNG) },
-              ),
-            )
-          },
-        }),
-        3,
-      )
-      // No E8 preview and no E10 at all; beats still carry the runner's stage and counts.
-      expect(server.uploads).toEqual([])
-      expect(server.events).toEqual([])
-      expect(server.calls.some((call) => call.startsWith("event") || call.startsWith("upload"))).toBe(false)
-      expect(server.progress[0]).toMatchObject({ stage: "build", counts: { pages: 3 } })
-      expect(server.finishes).toMatchObject([{ status: "done" }])
-      await rm(executorPath(), { force: true })
-    }
-  })
-
-  test("a no-consent refusal stops stage events without failing the run", async () => {
-    await machine()
-    for (const refused of ["upload", "event"] as const) {
-      const server = fakeChat(claim(true))
-      const consent = () => new ChatError(403, "events: 403", undefined, NO_PREVIEW_CONSENT_CODE)
-      const upload = server.chat.executorUpload
-      const event = server.chat.executorEvent
-      server.chat.executorUpload = async (auth, file) => {
-        server.calls.push(`upload ${file.engineAttachmentId}`)
-        if (refused === "upload") throw consent()
-        return upload(auth, file)
-      }
-      server.chat.executorEvent = async (auth, body) => {
-        server.calls.push(`event ${body.seq}`)
-        if (refused === "event") throw consent()
-        return event(auth, body)
-      }
-      await runOnce(
-        server.chat,
-        daemon({
-          looks: 6,
-          onPrompt: async (folder) => {
-            await writeRun(folder, "png/p01.png", PNG)
-            await writeRun(
-              folder,
-              ".run/events.jsonl",
-              lines(
-                { seq: 1, kind: "page", pass: 1, page: 1, pages: 2, file: "png/p01.png", sha256: hex(PNG) },
-                { seq: 2, kind: "brief", text: "Brief" },
-              ),
-            )
-          },
-        }),
-        3,
-      )
-      // One refused call, then nothing more for the run's events across later tail passes; the run finishes.
-      const tried = server.calls.filter((call) => call.startsWith("upload") || call.startsWith("event"))
-      expect(tried).toEqual(refused === "upload" ? ["upload preview:1"] : ["upload preview:1", "upload preview:1", "event 1"])
-      expect(server.finishes).toMatchObject([{ status: "done" }])
-      await rm(executorPath(), { force: true })
-    }
-  })
-
   test("beats from runner state", async () => {
     await machine()
-    const server = fakeChat(claim(true))
+    const server = fakeChat(claim())
     let folderSeen = ""
     await runOnce(
       server.chat,
@@ -449,7 +372,7 @@ describe("runner stage events", () => {
 
   test("a failing run waits for its in-flight preview event before finish", async () => {
     await machine()
-    const server = fakeChat(claim(true))
+    const server = fakeChat(claim())
     let signalUpload!: () => void
     let releaseUpload!: () => void
     const uploadStarted = new Promise<void>((resolve) => (signalUpload = resolve))
@@ -485,35 +408,9 @@ describe("runner stage events", () => {
     expect(server.finishes).toMatchObject([{ status: "failed", error: "prompt failed" }])
   })
 
-  test("another 403 does not stop stage events", async () => {
-    await machine()
-    const server = fakeChat(claim(true))
-    const event = server.chat.executorEvent
-    let refusals = 0
-    server.chat.executorEvent = async (auth, body) => {
-      if (refusals++ === 0) {
-        server.calls.push(`refused ${body.seq}`)
-        throw new ChatError(403, "events: 403", undefined, "Forbidden resource")
-      }
-      return event(auth, body)
-    }
-    await runOnce(
-      server.chat,
-      daemon({
-        looks: 6,
-        onPrompt: (folder) => writeRun(folder, ".run/events.jsonl", lines({ seq: 1, kind: "brief", text: "Brief" })),
-      }),
-      3,
-    )
-    // The refused seq is sent again on a later pass and lands; the run finishes.
-    expect(server.calls).toContain("refused 1")
-    expect(server.events.map((e) => e.seq)).toEqual([1])
-    expect(server.finishes).toMatchObject([{ status: "done" }])
-  })
-
   test("a refused event (400) stops stage events for the run", async () => {
     await machine()
-    const server = fakeChat(claim(true))
+    const server = fakeChat(claim())
     server.chat.executorEvent = async (_auth, body) => {
       server.calls.push(`event ${body.seq}`)
       throw new ChatError(400, "events: 400")
@@ -533,7 +430,7 @@ describe("runner stage events", () => {
 
   test("a non-gap 422 stops stage events instead of retrying it", async () => {
     await machine()
-    const server = fakeChat(claim(true))
+    const server = fakeChat(claim())
     server.chat.executorEvent = async (_auth, body) => {
       server.calls.push(`event ${body.seq}`)
       throw new ChatError(422, "events: 422")
@@ -558,14 +455,6 @@ describe("stage event rules", () => {
     return root
   }
   const auth: ExecutorAuth = { runId: RUN, secret: "k", machineId: "m", version: 1, packageDigest: DIGEST }
-
-  test("no consent is only the API's no-consent code", () => {
-    expect(noConsent(new ChatError(403, "x", undefined, NO_PREVIEW_CONSENT_CODE))).toBe(true)
-    expect(noConsent(new ChatError(403, "x", undefined, "another_code"))).toBe(false)
-    expect(noConsent(new ChatError(403, "x"))).toBe(false)
-    expect(noConsent(new ChatError(400, "x", undefined, NO_PREVIEW_CONSENT_CODE))).toBe(false)
-    expect(noConsent(new Error(NO_PREVIEW_CONSENT_CODE))).toBe(false)
-  })
 
   test("journal grammar", async () => {
     const run = await folder()
@@ -668,7 +557,7 @@ describe("stage event rules", () => {
         const out = answer(body.seq)
         if (out !== "ok") {
           if (typeof out === "number") throw new ChatError(out, `events: ${out}`)
-          throw new ChatError(out.status, `events: ${out.status}`, undefined, undefined, out.expectedSeq)
+          throw new ChatError(out.status, `events: ${out.status}`, undefined, out.expectedSeq)
         }
         return { duplicate: false, version: 1 }
       },
@@ -749,11 +638,8 @@ describe("stage event rules", () => {
     }
   })
 
-  test("an error keeps its stable body code and 422 expected sequence", async () => {
+  test("a 422 keeps its expected sequence", async () => {
     const replies = [
-      Response.json({ statusCode: 403, code: NO_PREVIEW_CONSENT_CODE, message: "copy may change" }, { status: 403 }),
-      Response.json({ code: "another_code", message: "Forbidden resource" }, { status: 403 }),
-      Response.json({ code: [NO_PREVIEW_CONSENT_CODE], message: "Forbidden resource" }, { status: 403 }),
       Response.json({ statusCode: 422, message: "out of order", expectedSeq: 2 }, { status: 422 }),
       Response.json({ message: "out of order", expectedSeq: "2" }, { status: 422 }),
       Response.json({ message: "not preview" }, { status: 422 }),
@@ -765,17 +651,13 @@ describe("stage event rules", () => {
       const store = { get: async () => undefined, set: async () => undefined, delete: async () => undefined }
       const api = new ChatApi(`http://127.0.0.1:${server.port}`, new AccessTokens("http://127.0.0.1:1", store, app))
       const errors: ChatError[] = []
-      for (let i = 0; i < 6; i++)
+      for (let i = 0; i < 3; i++)
         errors.push((await api.executorEvent(auth, { seq: 1, kind: "brief" }).catch((e) => e)) as ChatError)
-      expect(errors.map((error) => [error.status, error.code, error.expectedSeq])).toEqual([
-        [403, NO_PREVIEW_CONSENT_CODE, undefined],
-        [403, "another_code", undefined],
-        [403, undefined, undefined],
-        [422, undefined, 2],
-        [422, undefined, undefined],
-        [422, undefined, undefined],
+      expect(errors.map((error) => [error.status, error.expectedSeq])).toEqual([
+        [422, 2],
+        [422, undefined],
+        [422, undefined],
       ])
-      expect(errors.map(noConsent)).toEqual([true, false, false, false, false, false])
     } finally {
       server.stop(true)
     }
