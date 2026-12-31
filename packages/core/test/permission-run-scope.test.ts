@@ -332,4 +332,92 @@ describe("RunScope", () => {
     expect(MobileProfile.decide(sessionID, "edit", path.join(outside, "file.txt"), "ask")).toBe("ask")
     expect(RunScope.check(sessionID, SKILL, "scripts/install/setup.py", true).ok).toBe(false)
   })
+
+  test("child imports keep the package unchanged", async () => {
+    await using tmp = await tmpdir()
+    const sessionID = SessionV2.ID.make("ses_run_scope_children")
+    sessions.push(sessionID)
+    const folder = path.join(tmp.path, "run")
+    fs.mkdirSync(folder)
+    // The entry starts a child (no -B) that imports a package module, as run.py runs seed.py and build.py.
+    const root = install(path.join(tmp.path, "pkg"), {
+      "SKILL.md": "# pkg",
+      [ENTRY]: [
+        "import os, subprocess, sys",
+        "here = os.path.dirname(os.path.abspath(__file__))",
+        "subprocess.run([sys.executable, os.path.join(here, 'child.py')], check=True)",
+        "print('built')",
+      ].join("\n"),
+      "scripts/child.py": [
+        "import os, sys",
+        "sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib'))",
+        "import helper",
+        "helper.go()",
+      ].join("\n"),
+      "scripts/lib/helper.py": "def go():\n    print('child')\n",
+    })
+    MobileProfile.mark(sessionID, "edits")
+    expect(MobileProfile.grant(sessionID, folder)).toBe(true)
+    RunScope.set(scopeFor(sessionID, root)!)
+    MobileProfile.skillState(sessionID).loaded.add(SKILL)
+    const decisions: string[] = []
+    const permission = Layer.succeed(
+      PermissionV2.Service,
+      PermissionV2.Service.of({
+        assert: (input) =>
+          Effect.gen(function* () {
+            const effect = MobileProfile.decide(sessionID, input.action, input.resources[0] ?? "*", "ask", input.metadata)
+            decisions.push(effect)
+            if (effect !== "allow") return yield* new PermissionV2.BlockedError({ rules: [] })
+          }),
+        ask: () => Effect.die("unused"),
+        reply: () => Effect.die("unused"),
+        get: () => Effect.die("unused"),
+        forSession: () => Effect.die("unused"),
+        list: () => Effect.die("unused"),
+      }),
+    )
+    const skill: SkillV2.Info = {
+      name: SKILL,
+      description: "children",
+      location: AbsolutePath.make(path.join(root, "SKILL.md")),
+      content: "# pkg",
+    }
+    const skills = Layer.succeed(
+      SkillV2.Service,
+      SkillV2.Service.of({
+        transform: () => Effect.die("unused"),
+        reload: () => Effect.die("unused"),
+        sources: () => Effect.die("unused"),
+        list: () => Effect.succeed([skill]),
+      }),
+    )
+    const graph = AppNodeBuilder.build(
+      LayerNode.group([ToolRegistry.node, ToolRegistry.toolsNode, RunSkillScriptTool.node]),
+      [
+        [PermissionV2.node, permission],
+        [SkillV2.node, skills],
+        [ToolOutputStore.node, ToolOutputStore.nodeWithoutConfig],
+        [
+          Location.node,
+          Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(folder) }))),
+        ],
+      ],
+    )
+    const run = (id: string) =>
+      Effect.gen(function* () {
+        return yield* executeTool(yield* ToolRegistry.Service, {
+          sessionID,
+          ...toolIdentity,
+          call: { type: "tool-call", id, name: "run_skill_script", input: { skill: SKILL, script: ENTRY } },
+        })
+      }).pipe(Effect.provide(graph), Effect.scoped, Effect.runPromise)
+
+    expect(JSON.stringify(await run("call-first"))).toContain("child")
+    // No bytecode was written into the package, so the next scoped call still runs without asking.
+    expect(fs.existsSync(path.join(root, "scripts", "lib", "__pycache__"))).toBe(false)
+    expect(RunScope.check(sessionID, SKILL, ENTRY, false)).toEqual({ ok: true })
+    await run("call-second")
+    expect(decisions).toEqual(["allow", "allow"])
+  })
 })

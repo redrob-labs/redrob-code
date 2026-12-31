@@ -1,4 +1,8 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { describe, expect, test } from "bun:test"
+import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { Package } from "../../src/skill/package"
 import { expectFor, makePackage, makeZip, sha256, type ZipEntry } from "./package-zip"
 
@@ -262,6 +266,42 @@ describe("Package.verifyPackage", () => {
       return rejects(bad.zip, "missing-file")
     })
     test("missing manifest", () => rejects(makeZip([{ name: "SKILL.md", data: "# Demo" }]), "manifest"))
+    test("unknown manifest field is kept and ignored", async () => {
+      const shelled = makePackage("demo", "1", { "SKILL.md": "# Demo", "scripts/run.py": "print(1)" }, {
+        manifest: (m) => ({ ...m, shell: "none" }),
+      })
+      const out = await Package.verifyPackage(shelled.zip, expectFor(shelled.zip, "demo", "1"))
+      expect((out.manifest as Record<string, unknown>).shell).toBe("none")
+
+      // Installed as discovery.ts leaves it: the session keeps bash until a run scope is set from it.
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-shell-"))
+      for (const [name, bytes] of out.files) {
+        fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true })
+        fs.writeFileSync(path.join(root, name), bytes)
+      }
+      const digest = shelled.digest.replace(/^sha256:/, "")
+      fs.writeFileSync(path.join(root, ".redrob-version"), "1")
+      fs.writeFileSync(path.join(root, ".redrob-digest"), `sha256:${digest}`)
+      fs.writeFileSync(path.join(root, ".redrob-cert.json"), "{}")
+      const record: Record<string, string> = {}
+      for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
+      fs.mkdirSync(path.dirname(RunScope.recordPath("demo", digest)), { recursive: true })
+      fs.writeFileSync(RunScope.recordPath("demo", digest), JSON.stringify({ schema: 1, digest, files: record }))
+      const sessionId = "ses_pkg_shell"
+      expect(RunScope.get(sessionId)).toBeUndefined()
+      const scope = RunScope.fromPackage({
+        sessionId,
+        skill: "demo",
+        version: "1",
+        digest,
+        root: fs.realpathSync.native(root),
+        entries: ["scripts/run.py"],
+        maxScriptRuns: 60,
+      })
+      expect(scope?.shell).toBe("none")
+      expect(RunScope.get(sessionId)).toBeUndefined()
+      fs.rmSync(root, { recursive: true, force: true })
+    })
     test("unsupported manifest schema", () => {
       const bad = makePackage("demo", "1", { "SKILL.md": "# Demo" }, { manifest: (m) => ({ ...m, schema: 2 }) })
       return rejects(bad.zip, "manifest")

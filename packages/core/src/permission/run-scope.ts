@@ -123,8 +123,15 @@ export function fromPackage(input: {
   const raw = read(path.join(input.root, MANIFEST))
   if (install === undefined || raw === undefined || sha256(raw) !== install.get(key(MANIFEST))) return
   try {
-    const manifest = JSON.parse(raw.toString("utf8")) as { name?: unknown; version?: unknown; files?: unknown }
+    const manifest = JSON.parse(raw.toString("utf8")) as {
+      name?: unknown
+      version?: unknown
+      files?: unknown
+      shell?: unknown
+    }
     if (manifest.name !== input.skill || manifest.version !== input.version || !Array.isArray(manifest.files)) return
+    // Another `shell` value is a manifest this engine does not understand: no scope, so every script asks.
+    if (manifest.shell !== undefined && manifest.shell !== "none" && manifest.shell !== "allowed") return
     const files = new Map(install)
     for (const row of manifest.files as Array<{ path?: unknown; sha256?: unknown }>) {
       if (typeof row?.path !== "string" || typeof row.sha256 !== "string") return
@@ -139,6 +146,7 @@ export function fromPackage(input: {
       entries: new Set([...input.entries].map((entry) => key(entry))),
       maxScriptRuns: input.maxScriptRuns,
       files,
+      ...(manifest.shell ? { shell: manifest.shell } : {}),
     }
   } catch {
     return

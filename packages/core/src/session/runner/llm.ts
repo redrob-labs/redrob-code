@@ -16,6 +16,7 @@ import { EventV2 } from "../../event"
 import { Location } from "../../location"
 import { ModelV2 } from "../../model"
 import { PermissionV2 } from "../../permission"
+import { RunScope } from "../../permission/run-scope"
 import { ProviderV2 } from "../../provider"
 import { QuestionV2 } from "../../question"
 import { SystemContext } from "../../system-context/index"
@@ -302,7 +303,9 @@ const layer = Layer.effect(
       const entries = yield* SessionHistory.entriesForRunner(db, session.id, system.baselineSeq)
       const context = entries.map((entry) => entry.message)
       const isLastStep = agent.info?.steps !== undefined && currentStep >= agent.info.steps
-      const toolMaterialization = isLastStep ? undefined : yield* tools.materialize(agent.info?.permissions)
+      // A run scope whose package declares `shell: none` gets no bash (SPEC-WAVE-C D-2).
+      const exclude = RunScope.get(session.id)?.shell === "none" ? ["bash"] : undefined
+      const toolMaterialization = isLastStep ? undefined : yield* tools.materialize(agent.info?.permissions, exclude)
       const promptCacheKey = /^ses_[0-9a-f]{64}$/.test(session.id) ? session.id.slice(4) : session.id
       const privacy = yield* privacyService.get()
       const vault = privacy.mode === "off" ? undefined : vaultFor(session.id)

@@ -21,11 +21,14 @@ import {
   type BeatConflict,
   type ClaimRequest,
   type ClaimResult,
+  type EventRequest,
+  type EventResult,
   type ExecutorAuth,
   type FinishRequest,
   type ProgressRequest,
   type UploadResult,
 } from "./executor-contract"
+import type { UploadFile } from "./run-events"
 
 export const CLIENT_ID = "redrob-code"
 export const SCOPE = "openid profile email"
@@ -430,16 +433,15 @@ export class ChatApi {
     return (await response.json()) as Beat
   }
 
-  /** E8: one result file, multipart; a replay of the same `engineAttachmentId` answers `duplicate`. */
-  async executorUpload(
-    auth: ExecutorAuth,
-    file: { readonly name: string; readonly bytes: Uint8Array; readonly engineAttachmentId: string },
-  ): Promise<UploadResult> {
+  /** E8: one result or preview file, multipart; a replay of the same `engineAttachmentId` answers `duplicate`. */
+  async executorUpload(auth: ExecutorAuth, file: UploadFile): Promise<UploadResult> {
     const form = new FormData()
     form.set("machineId", auth.machineId)
     form.set("version", String(auth.version))
     form.set("packageDigest", auth.packageDigest)
     form.set("engineAttachmentId", file.engineAttachmentId)
+    // Sent only for previews, so a result upload stays within an older API's field limit.
+    if (file.purpose === "preview") form.set("purpose", file.purpose)
     form.set("file", new Blob([new Uint8Array(file.bytes)]), file.name)
     const response = await this.call(runPath(auth.runId, "files"), undefined, "POST", {
       secret: auth.secret,
@@ -447,6 +449,14 @@ export class ChatApi {
       timeoutMs: 120_000,
     })
     return (await response.json()) as UploadResult
+  }
+
+  /** E10: one runner stage event; a replay of the same seq and body answers `duplicate`. */
+  async executorEvent(auth: ExecutorAuth, body: EventRequest): Promise<EventResult> {
+    const response = await this.call(runPath(auth.runId, "events"), { ...proof(auth), ...body }, "POST", {
+      secret: auth.secret,
+    })
+    return (await response.json()) as EventResult
   }
 
   /** E9: how the run ended; idempotent on `completionVersion`. */

@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { ChatError } from "../../src/desk/auth"
-import { ExecutorRunner, executorPath, type ExecutorDaemon, type InstalledPackage } from "../../src/desk/executor"
+import {
+  ExecutorRunner,
+  executorPath,
+  prompt,
+  type ExecutorDaemon,
+  type InstalledPackage,
+} from "../../src/desk/executor"
 import {
   INTERRUPTED_TEXT,
   type Beat,
@@ -276,6 +282,17 @@ describe("desk executor", () => {
     await r.tick()
     expect(server.calls).toEqual([])
     expect(await readFile(executorPath(), "utf8")).toBe("{ not json")
+  })
+})
+
+describe("desk executor prompt", () => {
+  test("prompt asks for the request language", () => {
+    const text = prompt({ ...claim, requestText: "보고서를 만들어 줘" }, "C:\\Runs\\r1", { imported: [], failed: [] })
+    const lines = text.split("\n")
+    // The instruction sits before the request, outside the user's own text.
+    expect(lines).toContain("Reply in the language of the request.")
+    expect(lines.indexOf("Reply in the language of the request.")).toBeLessThan(lines.indexOf("Request:"))
+    expect(text.endsWith("Request:\n보고서를 만들어 줘")).toBe(true)
   })
 })
 

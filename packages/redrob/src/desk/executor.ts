@@ -19,8 +19,10 @@ import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
+import { runnerState, sendEvents, serial, type Queue, type UploadFile } from "./run-events"
 import {
   BEAT_INTERVAL_MS,
+  EVENT_TAIL_MS,
   EXECUTOR_JOURNAL,
   IMPORT_EXTENSIONS,
   IMPORT_LIMITS,
@@ -61,6 +63,12 @@ const OMITTED_NAME_MAX = 200
 const UPLOAD_TRIES = 3
 
 export type ExecutorDaemon = Pick<DaemonApi, "raw">
+/** The Chat calls the runner makes; E8 also takes a preview `purpose` (SPEC-WAVE-C C3). */
+export type RunnerChatApi = Omit<ExecutorChatApi, "executorUpload"> & {
+  readonly executorUpload: (auth: ExecutorAuth, file: UploadFile) => Promise<UploadResult>
+}
+/** A journal entry plus the last stage event E10 took (SPEC-WAVE-C C3 `events.sent`). */
+type JournalEntry = ExecutorJournalEntry & { readonly events?: { readonly sent: number } }
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
 
 /** A verified package install (redrob skill/discovery.ts archive path). */
@@ -75,6 +83,8 @@ export type InstalledPackage = {
 export type ExecutorOptions = {
   readonly pollMs?: number
   readonly beatMs?: number
+  /** How often the runner's stage journal is read; default `EVENT_TAIL_MS`. */
+  readonly tailMs?: number
   readonly interruptWaitMs?: number
   /** The files a session announced (`Forwarder.attachmentsOf`). */
   readonly attachments?: (sessionId: string) => readonly Attachment[]
@@ -107,7 +117,7 @@ export function executorPath(): string {
  * The journal's runs; no file is an empty journal. An unreadable or malformed file throws, so no run is
  * claimed and no entry is rewritten until the saved run keys can be read again.
  */
-async function readEntries(): Promise<Record<string, ExecutorJournalEntry>> {
+async function readEntries(): Promise<Record<string, JournalEntry>> {
   const text = await readFile(executorPath(), "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined
     throw error
@@ -116,13 +126,13 @@ async function readEntries(): Promise<Record<string, ExecutorJournalEntry>> {
   const value = JSON.parse(text) as { runs?: unknown } | null
   if (typeof value?.runs !== "object" || value.runs === null || Array.isArray(value.runs))
     throw new Error(`the run journal ${executorPath()} is not readable`)
-  return value.runs as Record<string, ExecutorJournalEntry>
+  return value.runs as Record<string, JournalEntry>
 }
 
 let writing: Promise<unknown> = Promise.resolve()
 
 /** Serialized read-change-replace of the whole file (as hive.ts). */
-function updateEntries(change: (runs: Record<string, ExecutorJournalEntry>) => void): Promise<void> {
+function updateEntries(change: (runs: Record<string, JournalEntry>) => void): Promise<void> {
   const run = writing.then(async () => {
     const runs = await readEntries()
     change(runs)
@@ -136,8 +146,8 @@ function updateEntries(change: (runs: Record<string, ExecutorJournalEntry>) => v
   return run
 }
 
-const setEntry = (id: string, entry: ExecutorJournalEntry) => updateEntries((runs) => void (runs[id] = entry))
-const patchEntry = (id: string, patch: Partial<ExecutorJournalEntry>) =>
+const setEntry = (id: string, entry: JournalEntry) => updateEntries((runs) => void (runs[id] = entry))
+const patchEntry = (id: string, patch: Partial<JournalEntry>) =>
   updateEntries((runs) => {
     const entry = runs[id]
     if (entry) runs[id] = { ...entry, ...patch }
@@ -415,6 +425,17 @@ type Running = {
   /** The beat in flight, if any. */
   beating?: Promise<void>
   timer?: ReturnType<typeof setInterval>
+  /** Every Chat call of the run (E7, E8, E10, E9), one at a time. */
+  queue: Queue
+  /** The card's consent covered previews. */
+  previews: boolean
+  /** The last stage event E10 took. */
+  sent: number
+  tailTimer?: ReturnType<typeof setInterval>
+  /** The journal pass in flight, if any. */
+  tailing?: Promise<void>
+  /** The finish is under way: no more stage events. */
+  closed?: boolean
 }
 
 type Result = Omit<FinishRequest, "completionVersion">
@@ -428,17 +449,19 @@ export class ExecutorRunner {
   readonly running = new Set<Promise<void>>()
   private readonly pollMs: number
   private readonly beatMs: number
+  private readonly tailMs: number
   private readonly interruptWaitMs: number
   private readonly installed: (skill: string) => Promise<InstalledPackage | undefined>
 
   constructor(
-    private readonly chat: ExecutorChatApi,
+    private readonly chat: RunnerChatApi,
     private readonly daemon: ExecutorDaemon,
     private readonly log: Logger,
     private readonly options: ExecutorOptions = {},
   ) {
     this.pollMs = options.pollMs ?? POLL_MS
     this.beatMs = options.beatMs ?? BEAT_INTERVAL_MS
+    this.tailMs = options.tailMs ?? EVENT_TAIL_MS
     this.interruptWaitMs = options.interruptWaitMs ?? INTERRUPT_WAIT_MS
     this.installed = options.installed ?? ((skill) => installedPackage(skill))
   }
@@ -581,7 +604,7 @@ export class ExecutorRunner {
   }
 
   private async run(claim: ClaimResult, auth: ExecutorAuth, self: Machine): Promise<void> {
-    const state: Running = { auth, seq: 0 }
+    const state: Running = { auth, seq: 0, queue: serial(), previews: claim.previewsAllowed === true, sent: 0 }
     let result: Result | undefined
     try {
       result = self.access === "read_only" ? { status: "failed", error: READ_ONLY } : await this.execute(claim, state)
@@ -594,14 +617,17 @@ export class ExecutorRunner {
         return
       } else result = { status: "failed", error: message(error) }
     } finally {
+      state.closed = true
       if (state.timer) clearInterval(state.timer)
+      if (state.tailTimer) clearInterval(state.tailTimer)
     }
     if (!result) {
       await dropEntry(claim.id)
       this.log.info(`executor: run ${claim.id} stopped (${state.ending})`)
       return
     }
-    await this.report(state.auth, { completionVersion: 1, ...result })
+    const finish = { completionVersion: 1, ...result }
+    await state.queue(() => this.report(state.auth, finish))
     this.log.info(`executor: run ${claim.id} ${result.status}`)
   }
 
@@ -642,6 +668,8 @@ export class ExecutorRunner {
     if (state.ending) return this.stopped(state)
     state.timer = setInterval(() => void this.beat(state), this.beatMs)
     state.timer.unref?.()
+    state.tailTimer = setInterval(() => void this.tail(state), this.tailMs)
+    state.tailTimer.unref?.()
 
     // False (an ask, a deny, no such skill): the model loads the skill itself, as today.
     await (this.options.preload ?? ((...args) => this.preload(...args)))(folder, sessionId, claim.skill.name).catch(
@@ -656,6 +684,12 @@ export class ExecutorRunner {
     if (state.ending || !out) return this.stopped(state)
     clearInterval(state.timer)
     state.timer = undefined
+    clearInterval(state.tailTimer)
+    state.tailTimer = undefined
+    // The lines the runner wrote last (the review at finish) go out before the results.
+    await state.tailing
+    await this.tail(state)
+    if (state.ending) return this.stopped(state)
     await this.beat(state, "finishing")
     if (state.ending) return this.stopped(state)
     const uploads = await this.upload(state, claim.limits.maxFileBytes)
@@ -753,18 +787,60 @@ export class ExecutorRunner {
 
   private async send(state: Running, stage: string): Promise<void> {
     try {
-      const beat = await this.chat.executorProgress(state.auth, {
-        seq: ++state.seq,
-        stage,
-        ...(state.sessionId ? { sessionId: state.sessionId } : {}),
-        ...(state.folderName ? { folderName: state.folderName } : {}),
-      })
-      state.auth = { ...state.auth, version: beat.version }
+      // The runner's own stage while it works; `finishing` stays the engine's. Its counts either way.
+      const runner = state.folder ? await runnerState(state.folder) : {}
+      const beat = await this.call(state, (auth) =>
+        this.chat.executorProgress(auth, {
+          seq: ++state.seq,
+          stage: stage === "working" ? (runner.stage ?? stage) : stage,
+          ...(runner.counts ? { counts: runner.counts } : {}),
+          ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+          ...(state.folderName ? { folderName: state.folderName } : {}),
+        }),
+      )
       if (beat.cancelRequested || finalStatus(beat.status)) state.ending = "cancelled"
     } catch (error) {
       this.conflict(state, error)
     } finally {
       state.beating = undefined
+    }
+  }
+
+  /** One run call behind the run's others, with the auth current when it starts; keeps the answered version. */
+  private call<T extends { readonly version: number }>(state: Running, job: (auth: ExecutorAuth) => Promise<T>) {
+    return state.queue(async () => {
+      const out = await job(state.auth)
+      state.auth = { ...state.auth, version: out.version }
+      return out
+    })
+  }
+
+  /** One pass over the runner's stage journal (a pass in flight is joined, not doubled). */
+  private tail(state: Running): Promise<void> {
+    state.tailing ??= this.sendEvents(state).finally(() => (state.tailing = undefined))
+    return state.tailing
+  }
+
+  private async sendEvents(state: Running): Promise<void> {
+    const event = this.chat.executorEvent?.bind(this.chat)
+    if (!event || !state.folder || state.ending || state.closed) return
+    try {
+      await sendEvents({
+        folder: state.folder,
+        sent: state.sent,
+        previews: state.previews,
+        call: (job) => this.call(state, job),
+        upload: (auth, file) => this.chat.executorUpload(auth, file),
+        event,
+        save: async (sent) => {
+          state.sent = sent
+          await patchEntry(state.auth.runId, { events: { sent } })
+        },
+        stopped: () => state.ending !== undefined || state.closed === true,
+        warn: (line) => this.log.warn(line),
+      })
+    } catch (error) {
+      this.conflict(state, error)
     }
   }
 
@@ -786,6 +862,8 @@ export class ExecutorRunner {
   private async stopped(state: Running): Promise<Result | undefined> {
     if (state.timer) clearInterval(state.timer)
     state.timer = undefined
+    if (state.tailTimer) clearInterval(state.tailTimer)
+    state.tailTimer = undefined
     if (state.sessionId) await this.interrupt(state.sessionId).catch(() => false)
     if (state.ending === "cancelled") return { status: "cancelled" }
     if (state.ending === "unauthorized") {
@@ -826,11 +904,9 @@ export class ExecutorRunner {
         let uploaded: UploadResult
         for (let attempt = 1; ; attempt++) {
           try {
-            uploaded = await this.chat.executorUpload(state.auth, {
-              name: attachment.name,
-              bytes,
-              engineAttachmentId: attachment.id,
-            })
+            uploaded = await this.call(state, (auth) =>
+              this.chat.executorUpload(auth, { name: attachment.name, bytes, engineAttachmentId: attachment.id }),
+            )
             break
           } catch (error) {
             const moved = error instanceof ChatError && error.status === 409 && error.conflict?.code === "moved"
@@ -923,6 +999,7 @@ export function prompt(claim: ClaimResult, folder: string, inputs: ImportResult)
   const failed = inputs.failed.map((f) => `\nnot imported: ${f.name} (${f.reason})`).join("")
   return (
     `Run skill ${claim.skill.name} (${claim.skill.entry ?? "SKILL.md"}) for the request below.\n` +
-    `Run folder: ${folder}\nInputs in assets/: ${names}${failed}\n\nRequest:\n${claim.requestText}`
+    `Run folder: ${folder}\nInputs in assets/: ${names}${failed}\n` +
+    `Reply in the language of the request.\n\nRequest:\n${claim.requestText}`
   )
 }

@@ -55,12 +55,14 @@ export function timeoutMs(seconds?: number) {
 /** Variable names a script never sees: the daemon's own password and anything that looks like a secret. */
 const SECRET_NAME = /(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL)/i
 
-/** The daemon's environment without secrets, plus UTF-8 I/O; nothing the caller supplies. */
+/** The daemon's environment without secrets, plus UTF-8 I/O and no bytecode; nothing the caller supplies. */
 export function scriptEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(source))
     if (value !== undefined && key !== "REDROB_SERVER_PASSWORD" && !SECRET_NAME.test(key)) env[key] = value
   env.PYTHONUTF8 = "1"
+  // Child processes inherit it, so no `__pycache__` lands in the package and the scope check stays ok.
+  env.PYTHONDONTWRITEBYTECODE = "1"
   return env
 }
 
