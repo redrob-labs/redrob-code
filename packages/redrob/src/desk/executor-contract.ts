@@ -188,7 +188,7 @@ export const PREVIEW_LIMITS = {
   maxPreviewTotal: 26_214_400,
   maxLongSidePx: 2_400,
   maxPixels: 4_000_000,
-  mimes: ["image/png", "image/jpeg", "image/webp"],
+  mimes: ["image/png"],
   maxEvents: 200,
   maxText: 4_000,
 } as const

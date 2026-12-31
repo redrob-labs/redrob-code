@@ -320,7 +320,7 @@ describe("runner stage events", () => {
     expect(server.events.find((event) => event.seq === 6)?.noteCode).toBe("preview_refused")
     expect(server.events.find((event) => event.seq === 4)?.noteCode).toBe("preview_refused")
     expect(warnings).toContain("executor: preview 4 not sent: a link")
-    expect(warnings).toContain("executor: preview 6 not sent: not a PNG, JPEG or WebP image")
+    expect(warnings).toContain("executor: preview 6 not sent: not a PNG image")
     expect(warnings).toContain("executor: preview 10 not sent: not a regular file")
     // Every event is in before the finish.
     expect(server.calls.indexOf("finish done")).toBeGreaterThan(server.calls.indexOf("event 10"))

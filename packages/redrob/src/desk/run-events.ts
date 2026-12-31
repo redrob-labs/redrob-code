@@ -209,8 +209,8 @@ export function eventRequest(
 export async function previewOf(folder: string, line: Line): Promise<UploadFile | FileRefusal> {
   const bytes = await readRunFile(folder, line.file, PREVIEW_LIMITS.maxPreviewBytes)
   if (!(bytes instanceof Uint8Array)) return bytes
-  if (!["png", "jpeg", "webp"].includes(sniff(bytes.subarray(0, 16)) ?? ""))
-    return { refused: "not a PNG, JPEG or WebP image", kind: "refused" }
+  // The runner writes PNG pages only.
+  if (sniff(bytes.subarray(0, 16)) !== "png") return { refused: "not a PNG image", kind: "refused" }
   if (typeof line.sha256 === "string" && createHash("sha256").update(bytes).digest("hex") !== line.sha256.toLowerCase())
     return { refused: "the image changed since the runner wrote it", kind: "refused" }
   return {
