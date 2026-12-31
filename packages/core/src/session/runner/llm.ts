@@ -33,8 +33,6 @@ import { SessionInput } from "../input"
 import { SessionMessage } from "../message"
 import { SessionSchema } from "../schema"
 import { SessionStore } from "../store"
-import { SessionTable } from "../sql"
-import { eq } from "drizzle-orm"
 import { type RunError, Service } from "./index"
 import { SessionRunnerModel } from "./model"
 import { createLLMEventPublisher } from "./publish-llm-event"
@@ -103,40 +101,6 @@ import { llmClient } from "../../effect/app-node-platform"
  * label and nothing else: an unset value sends no header.
  */
 const APP_NAME = process.env.REDROB_APP?.trim() || undefined
-
-const EFFORTS: readonly string[] = ["low", "medium", "high"]
-
-/**
- * The hand-off effort slot (SPEC-P1-P5 v4, section 6.7): `metadata.redrob.effort`, written once at session
- * create, becomes `reasoningEffort` for the Redrob provider when no selected variant sets the effort.
- * Anything else, or no value, sends nothing.
- */
-export function effortOptions(
-  metadata: Readonly<Record<string, unknown>> | null | undefined,
-  provider: string,
-  variant: string | undefined,
-): { readonly reasoningEffort?: "low" | "medium" | "high" } {
-  const effort = (metadata?.redrob as Record<string, unknown> | undefined)?.effort
-  if (provider !== ProviderV2.ID.redrob || variant !== undefined || typeof effort !== "string") return {}
-  return EFFORTS.includes(effort) ? { reasoningEffort: effort as "low" | "medium" | "high" } : {}
-}
-
-/** `effortOptions` for a stored session: SessionV2.Info carries no metadata, so the row is read. */
-const sessionEffort = (
-  db: Database.Interface["db"],
-  sessionID: SessionSchema.ID,
-  provider: string,
-  variant: string | undefined,
-) =>
-  db
-    .select({ metadata: SessionTable.metadata })
-    .from(SessionTable)
-    .where(eq(SessionTable.id, sessionID))
-    .get()
-    .pipe(
-      Effect.orDie,
-      Effect.map((row) => effortOptions(row?.metadata, provider, variant)),
-    )
 
 const layer = Layer.effect(
   Service,
@@ -299,7 +263,6 @@ const layer = Layer.effect(
       const system =
         initialized ?? (yield* SessionContextEpoch.prepare(db, events, loadSystemContext(agent), session.id))
       const model = yield* models.resolve(session)
-      const effort = yield* sessionEffort(db, session.id, model.provider, session.model?.variant)
       const entries = yield* SessionHistory.entriesForRunner(db, session.id, system.baselineSeq)
       const context = entries.map((entry) => entry.message)
       const isLastStep = agent.info?.steps !== undefined && currentStep >= agent.info.steps
@@ -319,9 +282,7 @@ const layer = Layer.effect(
             ...(APP_NAME ? { "x-redrob-app": APP_NAME } : {}),
           },
         },
-        providerOptions: {
-          openai: { promptCacheKey, ...effort },
-        },
+        providerOptions: { openai: { promptCacheKey } },
         system: [agent.info?.system, system.baseline]
           .filter((part): part is string => part !== undefined && part.length > 0)
           .map(SystemPart.make),

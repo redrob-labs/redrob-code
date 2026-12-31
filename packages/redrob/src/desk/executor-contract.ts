@@ -54,7 +54,6 @@ export type RunStatus =
   | "expired"
 
 export type FinishStatus = "done" | "failed" | "cancelled"
-export type Effort = "low" | "medium" | "high"
 
 /** Payload of a `desk.run` frame. */
 export type DeskRunPayload = {
@@ -87,7 +86,6 @@ export type ClaimResult = {
   readonly attachments: readonly RunInput[]
   readonly packageDigest: string
   readonly grantAccepted: boolean
-  readonly effort: Effort | null
   readonly limits: RunLimits
   /** SPEC-WAVE-C C3: the card's consent covered previews; absent on an old API = false. */
   readonly previewsAllowed?: boolean
@@ -225,4 +223,4 @@ export type EventResult = { readonly duplicate: boolean; readonly version: numbe
 
 /** Session metadata key the hand-off writes at create (immutable once set, spec 6.7). */
 export const SESSION_METADATA_KEY = "redrob"
-export type SessionRunMetadata = { readonly runId: string; readonly skill: string; readonly effort?: Effort }
+export type SessionRunMetadata = { readonly runId: string; readonly skill: string }

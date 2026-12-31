@@ -78,7 +78,7 @@ describe("session action routes", () => {
       Effect.gen(function* () {
         const test = yield* TestInstance
         const headers = { "Content-Type": "application/json" }
-        const redrob = { runId: "run-1", skill: "kbd", effort: "high" }
+        const redrob = { runId: "run-1", skill: "kbd" }
 
         // The desk executor's create (desk/executor.ts): the folder in the query, the run fields in the body.
         const created = yield* request(`/session?directory=${encodeURIComponent(test.directory)}`, {
@@ -101,15 +101,15 @@ describe("session action routes", () => {
 
         // Changing or removing a run field is refused and changes nothing.
         const exit = yield* SessionNs.Service.use((svc) =>
-          svc.setMetadata({ sessionID: session.id, metadata: { redrob: { ...redrob, effort: "low" } } }),
+          svc.setMetadata({ sessionID: session.id, metadata: { redrob: { ...redrob, skill: "other" } } }),
         ).pipe(Effect.exit)
         expect(Exit.isFailure(exit)).toBe(true)
         expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain(
-          "Session metadata field redrob.effort cannot change",
+          "Session metadata field redrob.skill cannot change",
         )
         for (const next of [
-          { ...redrob, effort: "low" },
-          { runId: "run-1", skill: "kbd" },
+          { ...redrob, runId: "run-2" },
+          { runId: "run-1" },
           { ...redrob, skill: "other" },
         ]) {
           const refused = yield* requestInDirectory(`/session/${session.id}`, test.directory, {

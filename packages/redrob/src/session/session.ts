@@ -221,7 +221,7 @@ const Model = Schema.Struct({
 
 export const Metadata = Schema.Record(Schema.String, Schema.Any)
 /** `metadata.redrob` fields a hand-off session sets at create and `setMetadata` never changes. */
-export const IMMUTABLE_RUN_FIELDS: readonly string[] = ["effort", "runId", "skill"]
+export const IMMUTABLE_RUN_FIELDS: readonly string[] = ["runId", "skill"]
 
 export const Info = Schema.Struct({
   id: SessionID,

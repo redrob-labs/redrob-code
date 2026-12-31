@@ -609,11 +609,7 @@ export class ExecutorRunner {
       fetch: this.options.fetch,
     })
 
-    const metadata: SessionRunMetadata = {
-      runId: claim.id,
-      skill: claim.skill.name,
-      ...(claim.effort ? { effort: claim.effort } : {}),
-    }
+    const metadata: SessionRunMetadata = { runId: claim.id, skill: claim.skill.name }
     // The v1 create takes metadata (session/session.ts CreateInput); the v2 one takes only a location.
     const created = await this.daemon.raw("POST", `/session?directory=${encodeURIComponent(folder)}`, {
       metadata: { [SESSION_METADATA_KEY]: metadata },

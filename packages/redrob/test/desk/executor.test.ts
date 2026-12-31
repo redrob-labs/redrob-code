@@ -35,7 +35,6 @@ const claim: ClaimResult = {
   attachments: [],
   packageDigest: DIGEST,
   grantAccepted: false,
-  effort: null,
   limits: { maxFiles: 12, maxFileBytes: 10485760, maxBytes: 62914560, maxScriptRuns: 60, lifetimeMinutes: 60 },
 }
 

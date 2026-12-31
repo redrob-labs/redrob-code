@@ -345,26 +345,6 @@ describe("SessionRunnerModel", () => {
     }),
   )
 
-  it.effect("effort from session metadata", () =>
-    Effect.gen(function* () {
-      // Which sessions send it is tested through the runner (session-runner.test.ts). The option the runner
-      // sends for a stored `high`, on the Console's OpenAI-compatible Chat route, becomes `reasoning_effort`.
-      const resolved = yield* SessionRunnerModel.fromCatalogModel(
-        model({ type: "aisdk", package: "@ai-sdk/openai-compatible", url: "https://console.example/v1" }),
-      )
-      const body = (options: Record<string, unknown>) =>
-        LLMClient.prepare(
-          LLM.request({
-            model: resolved,
-            prompt: "Hello",
-            providerOptions: { openai: { promptCacheKey: "k", ...options } },
-          }),
-        ).pipe(Effect.map((prepared) => prepared.body))
-      expect(yield* body({ reasoningEffort: "high" })).toMatchObject({ reasoning_effort: "high" })
-      expect(JSON.stringify(yield* body({}))).not.toContain("reasoning_effort")
-    }),
-  )
-
   it.effect("rejects catalog APIs without a native route", () =>
     Effect.gen(function* () {
       const failure = yield* SessionRunnerModel.fromCatalogModel(

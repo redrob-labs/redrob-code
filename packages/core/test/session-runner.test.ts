@@ -657,54 +657,6 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("sends the session's stored hand-off effort to the Redrob provider", () =>
-    Effect.gen(function* () {
-      yield* setup
-      const { db } = yield* Database.Service
-      const session = yield* SessionV2.Service
-      const redrob = Model.make({ id: "redrob-model", provider: ProviderV2.ID.redrob, route: OpenAIChat.route })
-      const high = { redrob: { runId: "run_1", skill: "docx", effort: "high" } }
-      const row = (id: string, values: Partial<typeof SessionTable.$inferInsert>) =>
-        db
-          .insert(SessionTable)
-          .values({
-            id: SessionV2.ID.make(id),
-            project_id: Project.ID.global,
-            slug: id,
-            directory: "/project",
-            title: id,
-            version: "test",
-            ...values,
-          })
-          .run()
-          .pipe(Effect.orDie)
-      yield* row("ses_effort_high", { metadata: high })
-      yield* row("ses_effort_variant", {
-        metadata: high,
-        model: { id: "redrob-model", providerID: ProviderV2.ID.redrob, variant: "low" },
-      })
-      yield* row("ses_effort_bad", { metadata: { redrob: { effort: "max" } } })
-      yield* row("ses_effort_none", {})
-      const sent = (id: string, use = redrob) =>
-        Effect.gen(function* () {
-          currentModel = use
-          requests.length = 0
-          response = []
-          yield* session.prompt({ sessionID: SessionV2.ID.make(id), prompt: Prompt.make({ text: "Go" }) })
-          expect(requests).toHaveLength(1)
-          return (requests[0]!.providerOptions as Record<string, Record<string, unknown>> | undefined)?.openai
-        })
-
-      // Stored at create, sent for the Redrob provider; a variant, another provider, an unknown or absent
-      // value send nothing (SPEC-P1-P5 v4, section 6.7).
-      expect(yield* sent("ses_effort_high")).toMatchObject({ reasoningEffort: "high" })
-      expect(yield* sent("ses_effort_variant")).not.toHaveProperty("reasoningEffort")
-      expect(yield* sent("ses_effort_high", model)).not.toHaveProperty("reasoningEffort")
-      expect(yield* sent("ses_effort_bad")).not.toHaveProperty("reasoningEffort")
-      expect(yield* sent("ses_effort_none")).not.toHaveProperty("reasoningEffort")
-    }),
-  )
-
   it.effect("retries the first provider turn after system context becomes available", () =>
     Effect.gen(function* () {
       yield* setup
