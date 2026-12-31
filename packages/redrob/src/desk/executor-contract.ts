@@ -195,7 +195,6 @@ export const PREVIEW_LIMITS = {
   mimes: ["image/png", "image/jpeg", "image/webp"],
   maxEvents: 200,
   maxText: 4_000,
-  maxNote: 200,
 } as const
 
 /** Stable 403 body code when the run's card gave no preview consent. */
@@ -217,7 +216,6 @@ export type EventRequest = {
   readonly page?: number
   readonly pages?: number
   readonly text?: string
-  readonly note?: string
   /** Stable localization key; prose stays in engine logs. */
   readonly noteCode?: PreviewNoteCode
   readonly attachmentId?: string

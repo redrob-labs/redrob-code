@@ -112,20 +112,19 @@ export async function runFile(folder: string, relative: unknown): Promise<string
   return at
 }
 
+/** Why a run file was not accepted, with a stable kind for the API note code. */
+type FileRefusal = { readonly refused: string; readonly kind: "refused" | "too_large" }
+
 /** A run file's bytes through one handle, at most `max`, with the path rule checked before and after the read. */
-export async function readRunFile(
-  folder: string,
-  relative: unknown,
-  max: number,
-): Promise<Uint8Array | { refused: string }> {
+export async function readRunFile(folder: string, relative: unknown, max: number): Promise<Uint8Array | FileRefusal> {
   const file = await runFile(folder, relative)
-  if (typeof file !== "string") return file
+  if (typeof file !== "string") return { ...file, kind: "refused" }
   const bytes = await readCapped(file, max).catch(() => null)
-  if (bytes === undefined) return { refused: "too large" }
-  if (bytes === null) return { refused: "missing" }
+  if (bytes === undefined) return { refused: "too large", kind: "too_large" }
+  if (bytes === null) return { refused: "missing", kind: "refused" }
   // A component swapped for a link while the file was open.
   const again = await runFile(folder, relative)
-  return typeof again === "string" && same(again, file) ? bytes : { refused: "the run folder changed" }
+  return typeof again === "string" && same(again, file) ? bytes : { refused: "the run folder changed", kind: "refused" }
 }
 
 /** The runner's stage and counts for a beat; empty when there is no readable state yet. */
@@ -212,12 +211,13 @@ export function eventRequest(
 }
 
 /** The page image of a journal line as a preview upload, or why it is not sent. */
-export async function previewOf(folder: string, line: Line): Promise<UploadFile | { refused: string }> {
+export async function previewOf(folder: string, line: Line): Promise<UploadFile | FileRefusal> {
   const bytes = await readRunFile(folder, line.file, PREVIEW_LIMITS.maxPreviewBytes)
   if (!(bytes instanceof Uint8Array)) return bytes
-  if (!["png", "jpeg", "webp"].includes(sniff(bytes.subarray(0, 16)) ?? "")) return { refused: "not a PNG, JPEG or WebP image" }
+  if (!["png", "jpeg", "webp"].includes(sniff(bytes.subarray(0, 16)) ?? ""))
+    return { refused: "not a PNG, JPEG or WebP image", kind: "refused" }
   if (typeof line.sha256 === "string" && createHash("sha256").update(bytes).digest("hex") !== line.sha256.toLowerCase())
-    return { refused: "the image changed since the runner wrote it" }
+    return { refused: "the image changed since the runner wrote it", kind: "refused" }
   return {
     name: path.basename(String(line.file)),
     bytes,
@@ -240,8 +240,8 @@ const refusedUpload = (error: unknown) =>
 /**
  * Sends the journal lines after `sent`, one at a time, each saved once E10 took it. A lost answer, a moved
  * version or a refused key throws (the caller applies it; the next pass sends the line again, which E8 and
- * E10 answer as duplicates); so do a 403 and a refused event (400), which the caller treats as the end of
- * events when it is the no-consent refusal or the 400.
+ * E10 answer as duplicates); so do a 403 and a refused event (400 or a non-gap 422), which the caller
+ * treats as the end of events for the run.
  * Called only for a run whose card gave preview consent. Returns the last seq sent.
  */
 export async function sendEvents(input: {
@@ -262,7 +262,7 @@ export async function sendEvents(input: {
     if (line.kind === "page" && line.file !== undefined) {
       const file = await previewOf(input.folder, line)
       if ("refused" in file) {
-        noteCode = file.refused === "too large" ? "preview_too_large" : "preview_refused"
+        noteCode = file.kind === "too_large" ? "preview_too_large" : "preview_refused"
         input.warn(`executor: preview ${line.seq} not sent: ${file.refused}`)
       } else
         try {

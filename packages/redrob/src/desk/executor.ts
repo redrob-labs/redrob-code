@@ -63,7 +63,6 @@ const OMITTED_NAME_MAX = 200
 const UPLOAD_TRIES = 3
 
 export type ExecutorDaemon = Pick<DaemonApi, "raw">
-type JournalEntry = ExecutorJournalEntry
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
 
 /** A verified package install (redrob skill/discovery.ts archive path). */
@@ -112,7 +111,7 @@ export function executorPath(): string {
  * The journal's runs; no file is an empty journal. An unreadable or malformed file throws, so no run is
  * claimed and no entry is rewritten until the saved run keys can be read again.
  */
-async function readEntries(): Promise<Record<string, JournalEntry>> {
+async function readEntries(): Promise<Record<string, ExecutorJournalEntry>> {
   const text = await readFile(executorPath(), "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined
     throw error
@@ -121,13 +120,13 @@ async function readEntries(): Promise<Record<string, JournalEntry>> {
   const value = JSON.parse(text) as { runs?: unknown } | null
   if (typeof value?.runs !== "object" || value.runs === null || Array.isArray(value.runs))
     throw new Error(`the run journal ${executorPath()} is not readable`)
-  return value.runs as Record<string, JournalEntry>
+  return value.runs as Record<string, ExecutorJournalEntry>
 }
 
 let writing: Promise<unknown> = Promise.resolve()
 
 /** Serialized read-change-replace of the whole file (as hive.ts). */
-function updateEntries(change: (runs: Record<string, JournalEntry>) => void): Promise<void> {
+function updateEntries(change: (runs: Record<string, ExecutorJournalEntry>) => void): Promise<void> {
   const run = writing.then(async () => {
     const runs = await readEntries()
     change(runs)
@@ -141,8 +140,8 @@ function updateEntries(change: (runs: Record<string, JournalEntry>) => void): Pr
   return run
 }
 
-const setEntry = (id: string, entry: JournalEntry) => updateEntries((runs) => void (runs[id] = entry))
-const patchEntry = (id: string, patch: Partial<JournalEntry>) =>
+const setEntry = (id: string, entry: ExecutorJournalEntry) => updateEntries((runs) => void (runs[id] = entry))
+const patchEntry = (id: string, patch: Partial<ExecutorJournalEntry>) =>
   updateEntries((runs) => {
     const entry = runs[id]
     if (entry) runs[id] = { ...entry, ...patch }

@@ -13,18 +13,12 @@ import type {
   ProgressRequest,
   UploadFile,
 } from "../../src/desk/executor-contract"
-import { NO_PREVIEW_CONSENT_CODE } from "../../src/desk/executor-contract"
-import {
-  eventRequest,
-  journal,
-  noConsent,
-  runnerState,
-  sendEvents,
-  serial,
-} from "../../src/desk/run-events"
+import { NO_PREVIEW_CONSENT_CODE, PREVIEW_LIMITS } from "../../src/desk/executor-contract"
+import { eventRequest, journal, noConsent, previewOf, runnerState, sendEvents, serial } from "../../src/desk/run-events"
 import { machine, settingsPath } from "../../src/desk/settings"
+import type { Logger } from "../../src/desk/relay"
 
-const quiet = { info: () => undefined, warn: () => undefined }
+const quiet: Logger = { info: () => undefined, warn: () => undefined }
 const RUN = "1c4d0a5f-2b3c-4d4e-9f0a-1b2c3d4e5f60"
 const DIGEST = "b".repeat(64)
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 1, 2, 3, 4])
@@ -98,6 +92,7 @@ function daemon(opts: {
   looks?: number
   onCreate?: (folder: string) => Promise<void>
   onPrompt?: (folder: string) => Promise<void>
+  onInterrupt?: () => void
 }): ExecutorDaemon {
   let folder = ""
   let looks = 0
@@ -110,6 +105,10 @@ function daemon(opts: {
       }
       if (p.endsWith("/prompt")) {
         await opts.onPrompt?.(folder)
+        return { status: 200, body: {} }
+      }
+      if (method === "POST" && p.endsWith("/interrupt")) {
+        opts.onInterrupt?.()
         return { status: 200, body: {} }
       }
       if (p === "/api/session/active")
@@ -130,10 +129,10 @@ const writeRun = async (folder: string, relative: string, data: string | Uint8Ar
 }
 
 const roots: string[] = []
-async function runOnce(chat: ReturnType<typeof fakeChat>["chat"], engine: ExecutorDaemon, pollMs = 1) {
+async function runOnce(chat: ReturnType<typeof fakeChat>["chat"], engine: ExecutorDaemon, pollMs = 1, log = quiet) {
   const root = await mkdtemp(path.join(tmpdir(), "exec-events-"))
   roots.push(root)
-  const r = new ExecutorRunner(chat, engine, quiet, {
+  const r = new ExecutorRunner(chat, engine, log, {
     pollMs,
     beatMs: 2,
     tailMs: 2,
@@ -264,6 +263,7 @@ describe("runner stage events", () => {
     const outside = await mkdtemp(path.join(tmpdir(), "events-outside-"))
     roots.push(outside)
     await writeFile(path.join(outside, "p.png"), PNG)
+    const warnings: string[] = []
     await runOnce(
       server.chat,
       daemon({
@@ -271,6 +271,7 @@ describe("runner stage events", () => {
           await writeRun(folder, "png/p01.png", PNG)
           await writeRun(folder, "png/big.png", new Uint8Array(1_572_865).fill(0x89))
           await writeRun(folder, "png/text.png", "not an image")
+          await mkdir(path.join(folder, "png", "folder"), { recursive: true })
           await symlink(outside, path.join(folder, "png", "linked"), "junction")
           const page = (seq: number, file: string, sha256 = hex(PNG)) => ({
             seq,
@@ -294,32 +295,37 @@ describe("runner stage events", () => {
               page(7, "png/p01.png", "0".repeat(64)),
               page(8, "png\\p01.png"),
               page(9, "png/p01.png%2e"),
+              page(10, "png/folder"),
             ),
           )
         },
       }),
+      1,
+      { info: () => undefined, warn: (line: string) => warnings.push(line) },
     )
     // Only the plain in-folder files are uploaded; every other line goes out without a file and with a note.
     expect(server.uploads.map((file) => [file.engineAttachmentId, file.purpose, file.name])).toEqual([
       ["preview:1", "preview", "p01.png"],
       ["preview:8", "preview", "p01.png"],
     ])
-    expect(server.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    expect(server.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     for (const event of server.events) {
       if (event.seq === 1 || event.seq === 8) {
         expect(event.attachmentId).toBe(`att-preview:${event.seq}`)
-        expect(event.note).toBeUndefined()
+        expect(event.noteCode).toBeUndefined()
       } else {
         expect(event.attachmentId).toBeUndefined()
-        expect(event.note).toBeUndefined()
         expect(event.noteCode).toBe(event.seq === 5 ? "preview_too_large" : "preview_refused")
       }
     }
     expect(server.events.find((event) => event.seq === 5)?.noteCode).toBe("preview_too_large")
     expect(server.events.find((event) => event.seq === 6)?.noteCode).toBe("preview_refused")
     expect(server.events.find((event) => event.seq === 4)?.noteCode).toBe("preview_refused")
+    expect(warnings).toContain("executor: preview 4 not sent: a link")
+    expect(warnings).toContain("executor: preview 6 not sent: not a PNG, JPEG or WebP image")
+    expect(warnings).toContain("executor: preview 10 not sent: not a regular file")
     // Every event is in before the finish.
-    expect(server.calls.indexOf("finish done")).toBeGreaterThan(server.calls.indexOf("event 9"))
+    expect(server.calls.indexOf("finish done")).toBeGreaterThan(server.calls.indexOf("event 10"))
   })
 
   test("no consent sends counts only", async () => {
@@ -458,7 +464,7 @@ describe("runner stage events", () => {
     await runOnce(
       server.chat,
       daemon({
-        looks: 6,
+        looks: 0,
         onPrompt: async (folder) => {
           await writeRun(folder, "png/p01.png", PNG)
           await writeRun(
@@ -467,8 +473,10 @@ describe("runner stage events", () => {
             lines({ seq: 1, kind: "page", pass: 1, page: 1, pages: 1, file: "png/p01.png", sha256: hex(PNG) }),
           )
           await uploadStarted
-          releaseUpload()
           throw new Error("prompt failed")
+        },
+        onInterrupt: () => {
+          setTimeout(releaseUpload, 10)
         },
       }),
       3,
@@ -605,6 +613,15 @@ describe("stage event rules", () => {
     expect(await runnerState(await folder())).toEqual({})
   })
 
+  test("preview refusal has a stable kind independent of its log text", async () => {
+    const run = await folder()
+    await writeRun(run, "too-big.png", new Uint8Array(PREVIEW_LIMITS.maxPreviewBytes + 1))
+    expect(await previewOf(run, { seq: 1, kind: "page", file: "too-big.png" })).toEqual({
+      refused: "too large",
+      kind: "too_large",
+    })
+  })
+
   test("event body numbers and clipping", () => {
     const line = (fields: Record<string, unknown>) =>
       ({ seq: 1, kind: "page", ...fields }) as Parameters<typeof eventRequest>[0]
@@ -737,7 +754,9 @@ describe("stage event rules", () => {
     const replies = [
       Response.json({ statusCode: 403, code: NO_PREVIEW_CONSENT_CODE, message: "copy may change" }, { status: 403 }),
       Response.json({ code: "another_code", message: "Forbidden resource" }, { status: 403 }),
+      Response.json({ code: [NO_PREVIEW_CONSENT_CODE], message: "Forbidden resource" }, { status: 403 }),
       Response.json({ statusCode: 422, message: "out of order", expectedSeq: 2 }, { status: 422 }),
+      Response.json({ message: "out of order", expectedSeq: "2" }, { status: 422 }),
       Response.json({ message: "not preview" }, { status: 422 }),
     ]
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => replies.shift()! })
@@ -747,15 +766,17 @@ describe("stage event rules", () => {
       const store = { get: async () => undefined, set: async () => undefined, delete: async () => undefined }
       const api = new ChatApi(`http://127.0.0.1:${server.port}`, new AccessTokens("http://127.0.0.1:1", store, app))
       const errors: ChatError[] = []
-      for (let i = 0; i < 4; i++)
+      for (let i = 0; i < 6; i++)
         errors.push((await api.executorEvent(auth, { seq: 1, kind: "brief" }).catch((e) => e)) as ChatError)
       expect(errors.map((error) => [error.status, error.code, error.expectedSeq])).toEqual([
         [403, NO_PREVIEW_CONSENT_CODE, undefined],
         [403, "another_code", undefined],
+        [403, undefined, undefined],
         [422, undefined, 2],
         [422, undefined, undefined],
+        [422, undefined, undefined],
       ])
-      expect(errors.map(noConsent)).toEqual([true, false, false, false])
+      expect(errors.map(noConsent)).toEqual([true, false, false, false, false, false])
     } finally {
       server.stop(true)
     }
