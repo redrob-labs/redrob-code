@@ -14,9 +14,11 @@ export const LIMITS = {
 }
 
 /** Name of the generated manifest at the archive root. */
-export const MANIFEST = ".redrob-package.json"
+const MANIFEST = ".redrob-package.json"
 /** Install metadata written by the engine; never allowed inside an archive. */
 export const ENGINE_FILES = [".redrob-version", ".redrob-digest", ".redrob-cert.json", ".redrob-install.json"]
+/** Files only a package install writes; the per-file path removes them so no stale record survives. */
+export const ARCHIVE_ONLY_FILES = [".redrob-digest", MANIFEST, ".redrob-cert.json", ".redrob-install.json"]
 
 /** Archive rejection; `rule` names the conformance rule that failed. */
 export class PackageError extends Error {
@@ -54,7 +56,7 @@ const HEX = /^[0-9a-f]{64}$/
 const RESERVED = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)$/i
 
 /** Lowercase hex SHA-256 of bytes. */
-export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 /** Strips an optional `sha256:` prefix and checks the hex form. */
 const hex = (value: unknown, rule: string) => {
@@ -64,7 +66,7 @@ const hex = (value: unknown, rule: string) => {
 }
 
 /** Rejects any path that is not a plain relative POSIX path safe on Windows, macOS and Linux. */
-export const checkPath = (name: string) => {
+const checkPath = (name: string) => {
   if (name.length === 0) fail("path", "empty name")
   if (/[\u0000-\u001f\u007f]/.test(name)) fail("control", JSON.stringify(name))
   if (name.includes("\\")) fail("backslash", name)
@@ -120,6 +122,19 @@ const checkEntry = (entry: zip.Entry, view: DataView) => {
   const flags = view.getUint16(entry.offset + 6, true)
   if (flags & 0x41) fail("encrypted", name)
   if (flags & 0x08) fail("data-descriptor", name)
+  const localNameLength = view.getUint16(entry.offset + 26, true)
+  const localExtraLength = view.getUint16(entry.offset + 28, true)
+  const localEnd = entry.offset + 30 + localNameLength + localExtraLength
+  if (localEnd > view.byteLength) fail("format", `local header ${name}`)
+  const localName = new Uint8Array(view.buffer, view.byteOffset + entry.offset + 30, localNameLength)
+  if (
+    view.getUint16(entry.offset + 8, true) !== entry.compressionMethod ||
+    view.getUint32(entry.offset + 18, true) !== entry.compressedSize ||
+    view.getUint32(entry.offset + 22, true) !== entry.uncompressedSize ||
+    localName.length !== entry.rawFilename.length ||
+    localName.some((byte, index) => byte !== entry.rawFilename[index])
+  )
+    fail("format", `local header mismatch ${name}`)
   if (entry.uncompressedSize > LIMITS.fileBytes) fail("expanded-bytes", name)
   if (entry.uncompressedSize > LIMITS.ratioFloor && entry.uncompressedSize > LIMITS.ratio * entry.compressedSize)
     fail("ratio", name)

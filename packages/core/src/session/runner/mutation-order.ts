@@ -14,15 +14,15 @@ import { Deferred, Effect } from "effect"
  * sibling left. The conditional commit in FileMutation still fails on any other change. Calls on
  * other files, and every other tool, stay parallel.
  */
-export const TOOLS: ReadonlySet<string> = new Set(["edit", "write"])
+const TOOLS: ReadonlySet<string> = new Set(["edit", "write"])
 
 /** Runs an effect in its reserved place. */
-export type Slot = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+type Slot = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 
 const unordered: Slot = (effect) => effect
 
 /** The `path` input of an ordered tool call, else undefined. */
-export const targetPath = (name: string, input: unknown) => {
+const targetPath = (name: string, input: unknown) => {
   if (!TOOLS.has(name) || typeof input !== "object" || input === null) return undefined
   const value = (input as { readonly path?: unknown }).path
   return typeof value === "string" && value.length > 0 ? value : undefined
@@ -32,7 +32,7 @@ export const targetPath = (name: string, input: unknown) => {
  * Queue key for a target: the real path of the file, else of its folder plus the name, else the
  * absolute path. Lower-cased on Windows, whose paths ignore case.
  */
-export const key = (directory: string, target: string) =>
+const key = (directory: string, target: string) =>
   Effect.promise(async () => {
     const absolute = path.resolve(directory, target)
     const real =
