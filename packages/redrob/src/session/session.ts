@@ -220,6 +220,8 @@ const Model = Schema.Struct({
 })
 
 export const Metadata = Schema.Record(Schema.String, Schema.Any)
+/** `metadata.redrob` fields a hand-off session sets at create and `setMetadata` never changes. */
+export const IMMUTABLE_RUN_FIELDS: readonly string[] = ["runId", "skill"]
 
 export const Info = Schema.Struct({
   id: SessionID,
@@ -466,6 +468,14 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
   sessionID: SessionID,
 }) {}
 
+export class RunMetadataError extends Schema.TaggedErrorClass<RunMetadataError>()("SessionRunMetadataError", {
+  field: Schema.String,
+}) {
+  override get message() {
+    return `Session metadata field redrob.${this.field} cannot change`
+  }
+}
+
 export type NotFound = NotFoundError
 
 export interface Interface {
@@ -487,7 +497,7 @@ export interface Interface {
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
   readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
-  readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
+  readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void, RunMetadataError>
   readonly setAgentModel: (input: {
     sessionID: SessionID
     agent: string
@@ -871,6 +881,14 @@ const layer: Layer.Layer<
     })
 
     const setMetadata = Effect.fn("Session.setMetadata")(function* (input: typeof SetMetadataInput.Type) {
+      // The hand-off run fields are written only at create (SPEC-P1-P5 v4, section 6.7): never added,
+      // changed or removed later.
+      const before = (yield* get(input.sessionID).pipe(Effect.orDie)).metadata?.redrob as
+        | Record<string, unknown>
+        | undefined
+      const after = input.metadata.redrob as Record<string, unknown> | undefined
+      for (const key of IMMUTABLE_RUN_FIELDS)
+        if (after?.[key] !== before?.[key]) return yield* new RunMetadataError({ field: key })
       yield* patch(input.sessionID, { metadata: input.metadata, time: { updated: Date.now() } }).pipe(Effect.orDie)
     })
 

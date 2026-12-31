@@ -90,6 +90,67 @@ export function merge(...rulesets: Permission.Ruleset[]): Permission.Ruleset {
   return rulesets.flat()
 }
 
+/** The services one evaluation reads: the session's agent rules, saved approvals and the mobile profile. */
+type EvaluationServices = {
+  readonly location: Location.Interface
+  readonly agents: AgentV2.Interface
+  readonly sessions: SessionStore.Interface
+  readonly saved: PermissionSaved.Interface
+}
+
+/**
+ * What a request would get now, without registering it: `deny`, `ask` or `allow`. Shared by the service
+ * and by callers that must never raise an ask (the hand-off skill preload, skill/activation.ts).
+ */
+export const evaluateWith = (services: EvaluationServices) => {
+  const savedRules = EffectRuntime.fnUntraced(function* () {
+    return (yield* services.saved.list({ projectID: services.location.project.id })).map(
+      (item): Permission.Rule => ({ action: item.action, resource: item.resource, effect: "allow" }),
+    )
+  })
+
+  const configured = EffectRuntime.fn("PermissionV2.configured")(function* (
+    sessionID: SessionV2.ID,
+    agentID?: AgentV2.ID,
+  ) {
+    const session = yield* services.sessions.get(sessionID)
+    if (!session) return yield* new SessionV2.NotFoundError({ sessionID })
+    const agent = yield* services.agents.resolve(agentID ?? session.agent)
+    return agent?.permissions ?? missingAgentPermissions
+  })
+
+  const evaluateInput = EffectRuntime.fnUntraced(function* (input: AssertInput) {
+    const rules = yield* configured(input.sessionID, input.agent)
+    if (denied(input, rules)) return { effect: "deny" as const, rules }
+    // Mobile permission profile: saved approvals do not carry over to the phone, and the session's
+    // approval mode (ask / edits / all) decides what asks there (permission/mobile.ts).
+    if (MobileProfile.isMobile(input.sessionID)) {
+      const resources = input.resources.length > 0 ? input.resources : ["*"]
+      const effects = resources.map((resource) =>
+        MobileProfile.decide(
+          input.sessionID,
+          input.action,
+          resource,
+          evaluate(input.action, resource, rules).effect,
+          input.metadata,
+        ),
+      )
+      const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
+      return { effect, rules }
+    }
+    const all = [...rules, ...(yield* savedRules())]
+    const effects = input.resources.map((resource) => evaluate(input.action, resource, all).effect)
+    const effect: Permission.Effect = effects.includes("deny") ? "deny" : effects.includes("ask") ? "ask" : "allow"
+    return { effect, rules: all }
+  })
+
+  return { savedRules, configured, evaluateInput }
+}
+
+function denied(input: AssertInput, rules: Permission.Ruleset) {
+  return input.resources.some((resource) => evaluate(input.action, resource, rules).effect === "deny")
+}
+
 export interface Interface {
   readonly ask: (input: AssertInput) => EffectRuntime.Effect<AskResult, SessionV2.NotFoundError>
   readonly assert: (input: AssertInput) => EffectRuntime.Effect<void, Error | SessionV2.NotFoundError>
@@ -129,54 +190,42 @@ const layer = Layer.effect(
       ),
     )
 
-    const savedRules = EffectRuntime.fnUntraced(function* () {
-      return (yield* saved.list({ projectID: location.project.id })).map(
-        (item): Permission.Rule => ({ action: item.action, resource: item.resource, effect: "allow" }),
-      )
-    })
-
-    const configured = EffectRuntime.fn("PermissionV2.configured")(function* (
-      sessionID: SessionV2.ID,
-      agentID?: AgentV2.ID,
-    ) {
-      const session = yield* sessions.get(sessionID)
-      if (!session) return yield* new SessionV2.NotFoundError({ sessionID })
-      const agent = yield* agents.resolve(agentID ?? session.agent)
-      return agent?.permissions ?? missingAgentPermissions
-    })
-
-    function denied(input: AssertInput, rules: Permission.Ruleset) {
-      return input.resources.some((resource) => evaluate(input.action, resource, rules).effect === "deny")
-    }
+    const { savedRules, configured, evaluateInput } = evaluateWith({ location, agents, sessions, saved })
 
     function relevant(input: AssertInput, rules: Permission.Ruleset) {
       return rules.filter((rule) => Wildcard.match(input.action, rule.action))
     }
 
-    const evaluateInput = EffectRuntime.fnUntraced(function* (input: AssertInput) {
-      const rules = yield* configured(input.sessionID, input.agent)
-      if (denied(input, rules)) return { effect: "deny" as const, rules }
-      // Mobile permission profile: saved approvals do not carry over to the phone, and the session's
-      // approval mode (ask / edits / all) decides what asks there (permission/mobile.ts).
-      if (MobileProfile.isMobile(input.sessionID)) {
-        const resources = input.resources.length > 0 ? input.resources : ["*"]
-        const effects = resources.map((resource) =>
-          MobileProfile.decide(
-            input.sessionID,
-            input.action,
-            resource,
-            evaluate(input.action, resource, rules).effect,
-            input.metadata,
-          ),
-        )
-        const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
-        return { effect, rules }
-      }
-      const all = [...rules, ...(yield* savedRules())]
-      const effects = input.resources.map((resource) => evaluate(input.action, resource, all).effect)
-      const effect: Permission.Effect = effects.includes("deny") ? "deny" : effects.includes("ask") ? "ask" : "allow"
-      return { effect, rules: all }
+    /** Answers one pending request `always` once: it leaves the map first, so a second settle is a no-op. */
+    const settle = (id: ID, item: Pending) =>
+      EffectRuntime.gen(function* () {
+        if (pending.get(id) !== item) return
+        pending.delete(id)
+        yield* events.publish(Event.Replied, { sessionID: item.request.sessionID, requestID: id, reply: "always" })
+        yield* Deferred.succeed(item.deferred, undefined)
+      })
+
+    /** The session's pending requests that a new grant or run scope now allows go through. */
+    const sweep = (sessionID: SessionV2.ID) =>
+      EffectRuntime.uninterruptible(
+        EffectRuntime.gen(function* () {
+          for (const [id, item] of [...pending]) {
+            if (item.request.sessionID !== sessionID) continue
+            const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
+              EffectRuntime.catchTag("Session.NotFoundError", () => EffectRuntime.succeed(undefined)),
+            )
+            if (result?.effect === "allow") yield* settle(id, item)
+          }
+        }),
+      )
+
+    // Every folder grant and run scope set (permission/mobile.ts, permission/run-scope.ts) sweeps the session.
+    const runFork = EffectRuntime.runForkWith(yield* EffectRuntime.context())
+    const stopListening = MobileProfile.onGrant((sessionID) => {
+      if ([...pending.values()].some((item) => item.request.sessionID === sessionID))
+        runFork(sweep(SessionV2.ID.make(sessionID)))
     })
+    yield* EffectRuntime.addFinalizer(() => EffectRuntime.sync(stopListening))
 
     function request(input: AssertInput): Request {
       return {
@@ -214,6 +263,9 @@ const layer = Layer.effect(
     const assert = EffectRuntime.fn("PermissionV2.assert")((input: AssertInput) =>
       EffectRuntime.uninterruptibleMask((restore) =>
         EffectRuntime.gen(function* () {
+          // A grant that lands between the evaluation and the registration would miss this request: the
+          // sweep ran before it was pending. Re-evaluate when the session's grant epoch moved meanwhile.
+          const epoch = MobileProfile.grantEpoch(input.sessionID)
           const result = yield* evaluateInput(input)
           if (result.effect === "deny") {
             return yield* new BlockedError({
@@ -222,6 +274,12 @@ const layer = Layer.effect(
           }
           if (result.effect === "allow") return
           const item = yield* create(request(input), input.agent)
+          if (MobileProfile.grantEpoch(input.sessionID) !== epoch) {
+            const again = yield* evaluateInput(input).pipe(
+              EffectRuntime.catchTag("Session.NotFoundError", () => EffectRuntime.succeed(undefined)),
+            )
+            if (again?.effect === "allow") yield* settle(item.request.id, item)
+          }
           return yield* restore(Deferred.await(item.deferred)).pipe(
             EffectRuntime.catchTag("PermissionV2.DeclinedError", (error) => EffectRuntime.die(error)),
             EffectRuntime.ensuring(
@@ -269,6 +327,8 @@ const layer = Layer.effect(
           // else it is `once`. Then the session's other pending requests the grant now covers go through.
           if (MobileProfile.isMobile(existing.request.sessionID)) {
             const folder = existing.request.save?.[0]?.replace(/[\\/]\*$/, "")
+            // Out of the map before the grant, so the grant's own sweep never answers this request again.
+            pending.delete(input.requestID)
             const granted =
               input.reply === "always" &&
               existing.request.action === "external_directory" &&
@@ -278,20 +338,7 @@ const layer = Layer.effect(
             yield* Deferred.succeed(existing.deferred, undefined)
             pending.delete(input.requestID)
             if (!granted) return
-            for (const [id, item] of pending) {
-              if (item.request.sessionID !== existing.request.sessionID) continue
-              const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
-                EffectRuntime.catchTag("Session.NotFoundError", () => EffectRuntime.succeed(undefined)),
-              )
-              if (result?.effect !== "allow") continue
-              yield* events.publish(Event.Replied, {
-                sessionID: item.request.sessionID,
-                requestID: item.request.id,
-                reply: "always",
-              })
-              yield* Deferred.succeed(item.deferred, undefined)
-              pending.delete(id)
-            }
+            yield* sweep(existing.request.sessionID)
             return
           }
 

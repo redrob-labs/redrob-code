@@ -30,7 +30,9 @@ export * as MobileProfile from "./mobile"
 import os from "os"
 import path from "path"
 import { realpathSync, statSync } from "fs"
+import { Effect } from "effect"
 import { isReadOnlyCommand, isSandboxDestructive } from "./readonly"
+import type { Scope } from "./run-scope"
 
 const KEY = Symbol.for("redrob.mobile.permission-profile")
 
@@ -81,6 +83,12 @@ type Registry = {
   readonly dangerousActions: Set<string>
   readonly grants: Map<string, Grant>
   readonly skills: Map<string, SkillState>
+  /** Run scopes of hand-off sessions (permission/run-scope.ts). */
+  readonly scopes: Map<string, Scope>
+  /** Per-session grant epoch, bumped by every folder grant and scope set. */
+  readonly epochs: Map<string, number>
+  /** Called with the session id after each epoch bump (the permission service's reply sweep). */
+  readonly listeners: Set<(sessionID: string) => void>
 }
 
 /** What a folder grant covers in `edits`: reads and edits inside the folder, never `bash`. */
@@ -99,14 +107,58 @@ function registry(): Registry {
   const holder = globalThis as unknown as Record<symbol, Registry | undefined>
   let value = holder[KEY]
   if (!value) {
-    value = { sessions: new Set(), modes: new Map(), dangerousActions: new Set(), grants: new Map(), skills: new Map() }
+    value = {
+      sessions: new Set(),
+      modes: new Map(),
+      dangerousActions: new Set(),
+      grants: new Map(),
+      skills: new Map(),
+      scopes: new Map(),
+      epochs: new Map(),
+      listeners: new Set(),
+    }
     holder[KEY] = value
   }
-  // A registry made by an older copy of this module has no modes, grants or skills map.
-  if (!value.modes) (value as { modes: Map<string, ApprovalMode> }).modes = new Map()
-  if (!value.grants) (value as { grants: Map<string, Grant> }).grants = new Map()
-  if (!value.skills) (value as { skills: Map<string, SkillState> }).skills = new Map()
+  // A registry made by an older copy of this module lacks the newer maps.
+  const fill = value as Partial<Record<keyof Registry, unknown>>
+  fill.modes ??= new Map()
+  fill.grants ??= new Map()
+  fill.skills ??= new Map()
+  fill.scopes ??= new Map()
+  fill.epochs ??= new Map()
+  fill.listeners ??= new Set()
   return value
+}
+
+/** The session's run scopes registry (permission/run-scope.ts keeps its state here, cleared with the grant). */
+export function scopes(): Map<string, Scope> {
+  return registry().scopes
+}
+
+/** The session's grant epoch: bumped by every folder grant and run scope set. */
+export function grantEpoch(sessionID: string): number {
+  return registry().epochs.get(sessionID) ?? 0
+}
+
+/** Bumps the session's grant epoch and tells the listeners (pending requests the grant now covers go through). */
+export function bumpEpoch(sessionID: string): void {
+  const value = registry()
+  value.epochs.set(sessionID, grantEpoch(sessionID) + 1)
+  for (const listener of value.listeners) {
+    try {
+      listener(sessionID)
+    } catch (cause) {
+      // A failing listener must not undo the grant, but the sweep failure must remain diagnosable.
+      Effect.runFork(Effect.logWarning("permission grant listener failed", { sessionID, cause }))
+    }
+  }
+}
+
+/** Registers a listener for epoch bumps; returns its removal. */
+export function onGrant(listener: (sessionID: string) => void): () => void {
+  const listeners = registry().listeners
+  listeners.add(listener)
+  return () => listeners.delete(listener)
 }
 
 /** Mark a session as driven from a device, in the mode it asked for (each prompt updates it). */
@@ -147,7 +199,11 @@ export function within(root: string, target: string, platform: NodeJS.Platform =
  * A folder a whole-folder grant may cover: absolute (a drive letter on Windows), not a drive root, not a
  * UNC or device path (`\\server\share`, `\\?\`, `\\.\`), and neither home nor an ancestor of home.
  */
-export function grantable(directory: string, home = os.homedir(), platform: NodeJS.Platform = process.platform): boolean {
+export function grantable(
+  directory: string,
+  home = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   const lib = pathFor(platform)
   if (platform === "win32" ? !/^[A-Za-z]:[\\/]/.test(directory) : !lib.isAbsolute(directory)) return false
   const value = normal(directory, platform)
@@ -188,6 +244,7 @@ export function grant(sessionID: string, directory: string): boolean {
   if (!info?.isDirectory()) return false
   const volume = path.parse(canonicalRoot).root.toLowerCase()
   registry().grants.set(sessionID, { sessionId: sessionID, canonicalRoot, volume, dev: info.dev, ino: info.ino })
+  bumpEpoch(sessionID)
   return true
 }
 
@@ -230,10 +287,13 @@ export function skillState(sessionID: string): SkillState {
   return value
 }
 
-/** The session was deleted: drop its grant, its loaded skills and its script run count. */
+/** The session was deleted: drop its grant, run scope, loaded skills, script run count and grant epoch. */
 export function clearGrant(sessionID: string): void {
-  registry().grants.delete(sessionID)
-  registry().skills.delete(sessionID)
+  const value = registry()
+  value.grants.delete(sessionID)
+  value.skills.delete(sessionID)
+  value.scopes.delete(sessionID)
+  value.epochs.delete(sessionID)
 }
 
 export function mode(sessionID: string): ApprovalMode {
@@ -269,6 +329,16 @@ export function decide(
     current === "edits" &&
     GRANT_ACTIONS.includes(action) &&
     insideGrant(sessionID, action === "external_directory" ? resource.replace(/[\\/]\*$/, "") : resource)
+  )
+    return "allow"
+  // The run scope (permission/run-scope.ts): the tool found the script an entry of the approved package and
+  // the installed package unchanged, so it runs inside the run folder grant without asking.
+  if (
+    current === "edits" &&
+    action === SKILL_SCRIPT_ACTION &&
+    metadata?.scope === true &&
+    typeof metadata.cwd === "string" &&
+    insideGrant(sessionID, metadata.cwd)
   )
     return "allow"
   // A skill script the tool cleared for this grant (every path arg inside it, not an install script, under

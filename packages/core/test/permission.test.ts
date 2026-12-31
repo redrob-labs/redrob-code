@@ -16,7 +16,10 @@ import { SessionV2 } from "@redrob-code/core/session"
 import { SessionTable } from "@redrob-code/core/session/sql"
 import { SessionStore } from "@redrob-code/core/session/store"
 import { eq } from "drizzle-orm"
+import { realpathSync } from "fs"
+import { MobileProfile } from "@redrob-code/core/permission/mobile"
 import { location } from "./fixture/location"
+import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
 const current = Layer.succeed(
@@ -279,6 +282,61 @@ describe("PermissionV2", () => {
             (reason) => Cause.isDieReason(reason) && reason.defect instanceof PermissionV2.DeclinedError,
           ),
         ).toBe(true)
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
+  it.live("request registered after a grant resolves", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const tmp = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const sessionID = SessionV2.ID.make("ses_test")
+      const folder = realpathSync.native(tmp.path)
+      MobileProfile.mark(sessionID, "edits")
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          MobileProfile.clearGrant(sessionID)
+          MobileProfile.unmark(sessionID)
+        }),
+      )
+      const service = yield* PermissionV2.Service
+      const events = yield* EventV2.Service
+      const asked: PermissionV2.Request[] = []
+      const replied: unknown[] = []
+      let grantOnAsk: string | undefined
+      const unsubscribe = yield* events.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === PermissionV2.Event.Replied.type) replied.push(event.data)
+          if (event.type !== PermissionV2.Event.Asked.type) return
+          asked.push(event.data as PermissionV2.Request)
+          // A grant landing while this request is being registered (after its evaluation asked).
+          if ((event.data as PermissionV2.Request).id === grantOnAsk) MobileProfile.grant(sessionID, folder)
+        }),
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const outside = (id: string) =>
+        assertion({ id: PermissionV2.ID.create(id), action: "external_directory", resources: [`${folder}/*`] })
+
+      // Two calls pending while the grant is given: both go through without a reply.
+      const first = yield* service.assert(outside("per_first")).pipe(Effect.forkScoped)
+      const second = yield* service.assert(outside("per_second")).pipe(Effect.forkScoped)
+      while (asked.length < 2) yield* Effect.yieldNow
+      expect(MobileProfile.grant(sessionID, folder)).toBe(true)
+      yield* Fiber.join(first)
+      yield* Fiber.join(second)
+      expect(replied).toEqual([
+        { sessionID, requestID: PermissionV2.ID.create("per_first"), reply: "always" },
+        { sessionID, requestID: PermissionV2.ID.create("per_second"), reply: "always" },
+      ])
+
+      // A call evaluated before the grant and registered after it resolves too.
+      MobileProfile.clearGrant(sessionID)
+      grantOnAsk = PermissionV2.ID.create("per_third")
+      yield* service.assert(outside("per_third"))
+      expect(replied).toHaveLength(3)
       expect(yield* service.list()).toEqual([])
     }),
   )

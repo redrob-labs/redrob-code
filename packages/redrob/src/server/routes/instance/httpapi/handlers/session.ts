@@ -192,11 +192,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof UpdatePayload.Type
     }) {
       const current = yield* requireSession(ctx.params.sessionID)
+      // Validate immutable run fields before any other write, so a refused patch is atomic.
+      if (ctx.payload.metadata !== undefined) {
+        yield* session
+          .setMetadata({ sessionID: ctx.params.sessionID, metadata: ctx.payload.metadata })
+          .pipe(Effect.catchTag("SessionRunMetadataError", () => Effect.fail(new HttpApiError.BadRequest({}))))
+      }
       if (ctx.payload.title !== undefined) {
         yield* session.setTitle({ sessionID: ctx.params.sessionID, title: ctx.payload.title })
-      }
-      if (ctx.payload.metadata !== undefined) {
-        yield* session.setMetadata({ sessionID: ctx.params.sessionID, metadata: ctx.payload.metadata })
       }
       if (ctx.payload.permission !== undefined) {
         yield* session.setPermission({

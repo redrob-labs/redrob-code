@@ -15,6 +15,20 @@
  */
 import { Flag } from "@redrob-code/core/flag/flag"
 import { DEFAULT_CHAT_API_URL } from "@/share/share-next"
+import {
+  RUN_SECRET_HEADER,
+  type Beat,
+  type BeatConflict,
+  type ClaimRequest,
+  type ClaimResult,
+  type EventRequest,
+  type EventResult,
+  type ExecutorAuth,
+  type FinishRequest,
+  type ProgressRequest,
+  type UploadFile,
+  type UploadResult,
+} from "./executor-contract"
 
 export const CLIENT_ID = "redrob-code"
 export const SCOPE = "openid profile email"
@@ -299,10 +313,51 @@ export class ChatError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The parsed 409 body of an executor route (`BeatConflictJson`), when it was one. */
+    readonly conflict?: BeatConflict,
+    /** The next sequence the API expects on a 422 gap. */
+    readonly expectedSeq?: number,
   ) {
     super(message)
   }
 }
+
+/** A 409 body with one of the executor conflict codes; undefined for anything else. */
+function conflictOf(body: unknown): BeatConflict | undefined {
+  if (typeof body !== "object" || body === null) return undefined
+  const value = body as Record<string, unknown>
+  if (value.code !== "stopped" && value.code !== "moved" && value.code !== "machine") return undefined
+  return value as BeatConflict
+}
+
+function isClaim(value: unknown): value is ClaimResult {
+  if (typeof value !== "object" || value === null) return false
+  const run = value as Record<string, unknown>
+  const skill = run.skill as Record<string, unknown> | undefined
+  return (
+    typeof run.id === "string" &&
+    typeof run.version === "number" &&
+    typeof run.packageDigest === "string" &&
+    typeof run.requestText === "string" &&
+    Array.isArray(run.attachments) &&
+    typeof run.limits === "object" &&
+    run.limits !== null &&
+    typeof skill?.name === "string" &&
+    typeof skill.version === "string" &&
+    (run.executorSecret === undefined || typeof run.executorSecret === "string")
+  )
+}
+
+/** The fields every post-claim call carries in its body (E7-E9). */
+const proof = (auth: ExecutorAuth) => ({
+  machineId: auth.machineId,
+  version: auth.version,
+  packageDigest: auth.packageDigest,
+})
+
+const runPath = (runId: string, rest: string) => `/chat/executor-runs/${encodeURIComponent(runId)}/${rest}`
+
+type CallOptions = { readonly secret?: string; readonly form?: FormData; readonly timeoutMs?: number }
 
 /** The chat API calls the daemon makes, with the redrob-auth bearer (the `/schedules` hive routes take it too). */
 export class ChatApi {
@@ -311,8 +366,14 @@ export class ChatApi {
     private readonly tokens: AccessTokens,
   ) {}
 
-  private async call(path: string, body?: unknown, method: "GET" | "POST" = "POST"): Promise<Response> {
+  private async call(
+    path: string,
+    body?: unknown,
+    method: "GET" | "POST" = "POST",
+    options: CallOptions = {},
+  ): Promise<Response> {
     let token = ""
+    const json = body !== undefined && !options.form
     const send = async () => {
       token = await this.tokens.get()
       return fetch(`${this.base}${path}`, {
@@ -320,10 +381,11 @@ export class ChatApi {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/json",
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(json ? { "Content-Type": "application/json" } : {}),
+          ...(options.secret ? { [RUN_SECRET_HEADER]: options.secret } : {}),
         },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(20_000),
+        ...(options.form ? { body: options.form } : json ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
       })
     }
     let response = await send()
@@ -331,8 +393,93 @@ export class ChatApi {
       this.tokens.invalidate(token)
       response = await send()
     }
-    if (!response.ok) throw new ChatError(response.status, `${path}: ${response.status}`)
+    if (!response.ok) {
+      const body = [409, 422].includes(response.status) ? await response.json().catch(() => undefined) : undefined
+      const expectedSeq = (body as { expectedSeq?: unknown } | undefined)?.expectedSeq
+      throw new ChatError(
+        response.status,
+        `${path}: ${response.status}`,
+        response.status === 409 ? conflictOf(body) : undefined,
+        response.status === 422 && typeof expectedSeq === "number" && Number.isSafeInteger(expectedSeq)
+          ? expectedSeq
+          : undefined,
+      )
+    }
     return response
+  }
+
+  // -- executor runs (executor-contract.ts `ExecutorChatApi`, spec section 2 E5-E9) ---------------
+
+  /** E5: claim with the wake's nonce, or (a retry) with the run secret instead. */
+  async executorClaim(runId: string, body: ClaimRequest, secret?: string): Promise<ClaimResult> {
+    const value = (await (await this.call(runPath(runId, "claim"), body, "POST", { secret })).json()) as unknown
+    if (!isClaim(value)) throw new ChatError(502, "claim: malformed answer")
+    return value
+  }
+
+  /** E6: a short-lived download URL for one of the run's inputs. */
+  async executorInputUrl(auth: ExecutorAuth, attachmentId: string): Promise<{ url: string; expiresIn: number }> {
+    const query = new URLSearchParams({
+      machineId: auth.machineId,
+      version: String(auth.version),
+      digest: auth.packageDigest,
+    })
+    const response = await this.call(
+      `${runPath(auth.runId, `inputs/${encodeURIComponent(attachmentId)}/url`)}?${query}`,
+      undefined,
+      "GET",
+      { secret: auth.secret },
+    )
+    const value = (await response.json()) as { url?: unknown; expiresIn?: unknown }
+    if (typeof value.url !== "string") throw new ChatError(502, "input url: malformed answer")
+    return { url: value.url, expiresIn: typeof value.expiresIn === "number" ? value.expiresIn : 0 }
+  }
+
+  /** E7: a progress beat; answers the run's state. */
+  async executorProgress(auth: ExecutorAuth, body: ProgressRequest): Promise<Beat> {
+    const response = await this.call(runPath(auth.runId, "progress"), { ...proof(auth), ...body }, "POST", {
+      secret: auth.secret,
+    })
+    return (await response.json()) as Beat
+  }
+
+  /** E8: one result or preview file, multipart; a replay of the same `engineAttachmentId` answers `duplicate`. */
+  async executorUpload(auth: ExecutorAuth, file: UploadFile): Promise<UploadResult> {
+    const form = new FormData()
+    form.set("machineId", auth.machineId)
+    form.set("version", String(auth.version))
+    form.set("packageDigest", auth.packageDigest)
+    form.set("engineAttachmentId", file.engineAttachmentId)
+    // Sent only for previews, so a result upload stays within an older API's field limit.
+    if (file.purpose === "preview") form.set("purpose", file.purpose)
+    form.set("file", new Blob([new Uint8Array(file.bytes)]), file.name)
+    const response = await this.call(runPath(auth.runId, "files"), undefined, "POST", {
+      secret: auth.secret,
+      form,
+      timeoutMs: 120_000,
+    })
+    return (await response.json()) as UploadResult
+  }
+
+  /** E10: one runner stage event; a replay of the same seq and body answers `duplicate`. */
+  async executorEvent(auth: ExecutorAuth, body: EventRequest): Promise<EventResult> {
+    const response = await this.call(runPath(auth.runId, "events"), { ...proof(auth), ...body }, "POST", {
+      secret: auth.secret,
+    })
+    const value = (await response.json().catch(() => undefined)) as Partial<EventResult> | null | undefined
+    if (
+      typeof value?.duplicate !== "boolean" ||
+      typeof value.version !== "number" ||
+      !Number.isSafeInteger(value.version) ||
+      value.version < 0
+    )
+      throw new ChatError(502, "event: malformed answer")
+    return { duplicate: value.duplicate, version: value.version }
+  }
+
+  /** E9: how the run ended; idempotent on `completionVersion`. */
+  async executorFinish(auth: ExecutorAuth, body: FinishRequest): Promise<void> {
+    await this.call(runPath(auth.runId, "finish"), { ...proof(auth), ...body }, "POST", { secret: auth.secret })
   }
 
   async relayTicket(): Promise<RelayTicket> {

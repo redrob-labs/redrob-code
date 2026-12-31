@@ -1,19 +1,23 @@
 export * as SkillTool from "./skill"
 
-import path from "path"
 import { ToolFailure } from "@redrob-code/llm"
 import { Effect, Layer, Schema } from "effect"
 import { makeLocationNode } from "../effect/app-node"
+import { AgentV2 } from "../agent"
+import { EventV2 } from "../event"
 import { FSUtil } from "../fs-util"
+import { Location } from "../location"
 import { SkillV2 } from "../skill"
+import { SkillActivation } from "../skill/activation"
 import { PermissionV2 } from "../permission"
-import { MobileProfile } from "../permission/mobile"
+import { PermissionSaved } from "../permission/saved"
+import { SessionV2 } from "../session"
+import { SessionStore } from "../session/store"
 import { ToolRegistry } from "./registry"
 import { Tool } from "./tool"
 import { Tools } from "./tools"
 
 export const name = "skill"
-const FILE_LIMIT = 10
 
 export const Input = Schema.Struct({
   name: Schema.String.annotate({ description: "The name of the skill from the available skills list" }),
@@ -33,24 +37,7 @@ export const description = [
   "The skill name must match one of the available skills in the system context.",
 ].join("\n")
 
-export const toModelOutput = (skill: SkillV2.Info, files: ReadonlyArray<string>) => {
-  const directory = path.dirname(skill.location)
-  return [
-    `<skill_content name="${skill.name}">`,
-    `# Skill: ${skill.name}`,
-    "",
-    skill.content.trim(),
-    "",
-    `Base directory for this skill: ${directory}`,
-    "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.",
-    "Note: file list is sampled.",
-    "",
-    "<skill_files>",
-    ...files.map((file) => `<file>${file}</file>`),
-    "</skill_files>",
-    "</skill_content>",
-  ].join("\n")
-}
+export const toModelOutput = SkillActivation.toModelOutput
 
 const unableToLoad = (name: string, error?: unknown) =>
   new ToolFailure({ message: `Unable to load skill ${name}`, error })
@@ -61,6 +48,28 @@ const layer = Layer.effectDiscard(
     const fs = yield* FSUtil.Service
     const skills = yield* SkillV2.Service
     const permission = yield* PermissionV2.Service
+    const location = yield* Location.Service
+
+    // The hand-off executor preloads a run's skill into its session in this location (skill/activation.ts).
+    const runPromise = Effect.runPromiseWith(
+      yield* Effect.context<
+        | SkillV2.Service
+        | FSUtil.Service
+        | EventV2.Service
+        | Location.Service
+        | AgentV2.Service
+        | SessionStore.Service
+        | PermissionSaved.Service
+      >(),
+    )
+    const unregister = SkillActivation.register(location.directory, {
+      preload: (input) =>
+        runPromise(SkillActivation.preload({ sessionID: SessionV2.ID.make(input.sessionID), name: input.name })),
+      note: (input) =>
+        runPromise(SkillActivation.note({ sessionID: SessionV2.ID.make(input.sessionID), text: input.text })),
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(unregister))
+
     yield* tools
       .register({
         [name]: Tool.make({
@@ -69,36 +78,19 @@ const layer = Layer.effectDiscard(
           output: Output,
           toModelOutput: ({ output }) => [{ type: "text", text: output.output }],
           execute: (input, context) =>
-            Effect.gen(function* () {
-              const current = yield* skills.list()
-              const skill = current.find((skill) => skill.name === input.name)
-              if (!skill) return yield* unableToLoad(input.name)
-              return yield* Effect.gen(function* () {
-                yield* permission.assert({
-                  action: name,
-                  resources: [skill.name],
-                  save: [skill.name],
-                  sessionID: context.sessionID,
-                  agent: context.agent,
-                  source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
-                })
-                // run_skill_script runs only scripts of skills this session loaded (tool/run-skill-script.ts).
-                MobileProfile.skillState(context.sessionID).loaded.add(skill.name)
-                const directory = path.dirname(skill.location)
-                const files =
-                  path.basename(skill.location) === "SKILL.md"
-                    ? (yield* fs.glob("**/*", { cwd: directory, absolute: true, include: "file", dot: true }))
-                        .filter((file) => path.basename(file) !== "SKILL.md")
-                        .toSorted()
-                        .slice(0, FILE_LIMIT)
-                    : []
-                return {
-                  name: skill.name,
-                  directory,
-                  output: toModelOutput(skill, files),
-                }
-              }).pipe(Effect.mapError((error) => unableToLoad(input.name, error)))
-            }),
+            SkillActivation.activate(
+              { skills, permission, fs },
+              {
+                name: input.name,
+                sessionID: context.sessionID,
+                agent: context.agent,
+                source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
+              },
+            ).pipe(
+              Effect.mapError((error) =>
+                unableToLoad(input.name, error._tag === "SkillActivation.NotFoundError" ? undefined : error),
+              ),
+            ),
         }),
       })
       .pipe(Effect.orDie)
@@ -108,5 +100,15 @@ const layer = Layer.effectDiscard(
 export const node = makeLocationNode({
   name: "tool/skill",
   layer,
-  deps: () => [ToolRegistry.node, FSUtil.node, SkillV2.node, PermissionV2.node],
+  deps: () => [
+    ToolRegistry.node,
+    FSUtil.node,
+    SkillV2.node,
+    PermissionV2.node,
+    Location.node,
+    EventV2.node,
+    AgentV2.node,
+    SessionStore.node,
+    PermissionSaved.node,
+  ],
 })
