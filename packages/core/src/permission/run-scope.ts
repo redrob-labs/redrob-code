@@ -44,7 +44,12 @@ export type Scope = {
   readonly maxScriptRuns: number
   /** Package-relative path (NFC, `/`, case-folded on Windows) to SHA-256 hex. */
   readonly files: ReadonlyMap<string, string>
+  /** Manifest `shell` (SPEC-WAVE-C C1): `none` drops bash from the session's tool list; absent = allowed. */
+  readonly shell?: Shell
 }
+
+/** Package manifest `shell` values (SPEC-WAVE-C C1). */
+export type Shell = "none" | "allowed"
 
 /** Why a scoped run was refused; the call then asks as today. */
 export type Mismatch =

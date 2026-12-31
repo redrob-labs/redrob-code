@@ -89,6 +89,8 @@ export type ClaimResult = {
   readonly grantAccepted: boolean
   readonly effort: Effort | null
   readonly limits: RunLimits
+  /** SPEC-WAVE-C C3: the card's consent covered previews; absent on an old API = false. */
+  readonly previewsAllowed?: boolean
 }
 
 export type ClaimRequest = {
@@ -167,7 +169,50 @@ export type ExecutorChatApi = {
     file: { readonly name: string; readonly bytes: Uint8Array; readonly engineAttachmentId: string },
   ) => Promise<UploadResult>
   readonly executorFinish: (auth: ExecutorAuth, body: FinishRequest) => Promise<void>
+  /** E10 (SPEC-WAVE-C C3); optional until T3 implements it on ChatApi. */
+  readonly executorEvent?: (auth: ExecutorAuth, body: EventRequest) => Promise<EventResult>
 }
+
+// ------------------------------------------------------------------ stage events (SPEC-WAVE-C C3)
+
+/** E8 form field `purpose`; absent = `result`. */
+export type UploadPurpose = "result" | "preview"
+
+/** Runner stage event kinds (`.run/events.jsonl`). */
+export type EventKind = "brief" | "page" | "review"
+
+/** Preview upload limits; the API enforces the same numbers. */
+export const PREVIEW_LIMITS = {
+  maxPreviews: 40,
+  maxPreviewBytes: 1_572_864,
+  maxPreviewTotal: 26_214_400,
+  maxLongSidePx: 2_400,
+  maxPixels: 4_000_000,
+  mimes: ["image/png", "image/jpeg", "image/webp"],
+  maxEvents: 200,
+  maxText: 4_000,
+  maxNote: 200,
+} as const
+
+/** Runner state and journal files under the run folder. */
+export const RUNNER_STATE_FILE = ".run/state.json"
+export const RUNNER_EVENTS_FILE = ".run/events.jsonl"
+/** Interval at which the engine tails the runner journal. */
+export const EVENT_TAIL_MS = 5_000
+
+/** E10 body besides ExecutorAuth. */
+export type EventRequest = {
+  readonly seq: number
+  readonly kind: EventKind
+  readonly pass?: number
+  readonly page?: number
+  readonly pages?: number
+  readonly text?: string
+  readonly note?: string
+  readonly attachmentId?: string
+}
+
+export type EventResult = { readonly duplicate: boolean; readonly version: number }
 
 /** Session metadata key the hand-off writes at create (immutable once set, spec 6.7). */
 export const SESSION_METADATA_KEY = "redrob"
