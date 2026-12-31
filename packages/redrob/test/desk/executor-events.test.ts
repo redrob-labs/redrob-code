@@ -408,12 +408,13 @@ describe("runner stage events", () => {
     expect(server.finishes).toMatchObject([{ status: "failed", error: "prompt failed" }])
   })
 
-  test("a refused event (400) stops stage events for the run", async () => {
+  // A 400 or a non-gap 422 would be refused on every pass: one try, then no more events; the run finishes.
+  test.each([400, 422])("a refused event (%d) stops stage events for the run", async (status) => {
     await machine()
     const server = fakeChat(claim())
     server.chat.executorEvent = async (_auth, body) => {
       server.calls.push(`event ${body.seq}`)
-      throw new ChatError(400, "events: 400")
+      throw new ChatError(status, `events: ${status}`)
     }
     await runOnce(
       server.chat,
@@ -421,25 +422,6 @@ describe("runner stage events", () => {
         looks: 6,
         onPrompt: (folder) =>
           writeRun(folder, ".run/events.jsonl", lines({ seq: 1, kind: "brief", text: "A" }, { seq: 2, kind: "brief", text: "B" })),
-      }),
-      3,
-    )
-    expect(server.calls.filter((call) => call.startsWith("event"))).toEqual(["event 1"])
-    expect(server.finishes).toMatchObject([{ status: "done" }])
-  })
-
-  test("a non-gap 422 stops stage events instead of retrying it", async () => {
-    await machine()
-    const server = fakeChat(claim())
-    server.chat.executorEvent = async (_auth, body) => {
-      server.calls.push(`event ${body.seq}`)
-      throw new ChatError(422, "events: 422")
-    }
-    await runOnce(
-      server.chat,
-      daemon({
-        looks: 6,
-        onPrompt: (folder) => writeRun(folder, ".run/events.jsonl", lines({ seq: 1, kind: "page" })),
       }),
       3,
     )
