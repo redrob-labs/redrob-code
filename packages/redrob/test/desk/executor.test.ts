@@ -53,7 +53,11 @@ function fakeChat(beats: (Beat | ChatError)[] = []) {
       if (next instanceof ChatError) throw next
       return next ?? { status: "running" as const, version: auth.version + 1, cancelRequested: false, leaseUntil: null }
     },
-    executorUpload: async () => ({ attachmentId: "att", duplicate: false, version: 1 }),
+    executorUpload: async (_auth: ExecutorAuth, _file: { name: string; bytes: Uint8Array; engineAttachmentId: string }) => ({
+      attachmentId: "att",
+      duplicate: false,
+      version: 1,
+    }),
     executorFinish: async (_auth: ExecutorAuth, body: FinishRequest) => {
       calls.push(`finish ${body.status}`)
       finishes.push(body)
@@ -191,5 +195,202 @@ describe("desk executor", () => {
     ])
     await wakeAndSettle(await runner(stopped.chat, fakeDaemon(stopped.calls)))
     expect(stopped.calls).toEqual(["claim", "create", "beat working v3", "interrupt ses_run", "finish cancelled"])
+  })
+
+  test("two wakes for one run claim once and keep the run key", async () => {
+    await machine()
+    // The first beat cancels, so the one run ends by itself.
+    const server = fakeChat([{ status: "running", version: 4, cancelRequested: true, leaseUntil: null }])
+    const r = await runner(server.chat, fakeDaemon(server.calls))
+    const wake = { v: 1 as const, runId: RUN, nonce: NONCE, skill: "kbd", digest: DIGEST }
+    await Promise.all([r.wake(wake), r.wake(wake)])
+    await Promise.all([...r.running])
+    expect(server.calls.filter((call) => call === "claim")).toEqual(["claim"])
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "cancelled" }])
+  })
+
+  test("a failure after the session started interrupts it before the run fails", async () => {
+    await machine()
+    const failing = (calls: string[], never = false): ExecutorDaemon => {
+      const inner = fakeDaemon(calls, { never })
+      return {
+        raw: (async (method: string, p: string, body?: unknown) => {
+          if (p.endsWith("/prompt")) throw new Error("daemon went away")
+          return inner.raw(method as "GET", p, body)
+        }) as ExecutorDaemon["raw"],
+      }
+    }
+    const notBeats = (calls: string[]) => calls.filter((call) => !call.startsWith("beat"))
+    const server = fakeChat()
+    await wakeAndSettle(await runner(server.chat, failing(server.calls)))
+    expect(notBeats(server.calls)).toEqual(["claim", "create", "interrupt ses_run", "finish failed"])
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "failed", error: "daemon went away" }])
+    expect((await journal()).runs).toEqual({})
+
+    // The session does not confirm it stopped: no finish, the entry stays for recovery.
+    const stuck = fakeChat()
+    await wakeAndSettle(await runner(stuck.chat, failing(stuck.calls, true), 20))
+    expect(notBeats(stuck.calls)).toEqual(["claim", "create", "interrupt ses_run"])
+    expect((await journal()).runs[RUN]).toMatchObject({ secret: claim.executorSecret, sessionId: "ses_run" })
+  })
+
+  test("an unreadable journal is kept and blocks new claims", async () => {
+    await mkdir(path.dirname(executorPath()), { recursive: true })
+    await writeFile(executorPath(), "{ not json")
+    const server = fakeChat()
+    const r = await runner(server.chat, fakeDaemon(server.calls))
+    await r.wake({ v: 1, runId: RUN, nonce: NONCE, skill: "kbd", digest: DIGEST }).catch(() => undefined)
+    await r.tick()
+    expect(server.calls).toEqual([])
+    expect(await readFile(executorPath(), "utf8")).toBe("{ not json")
+  })
+})
+
+describe("desk executor results", () => {
+  /** An engine whose turn ends with an answer after one active look. */
+  function answering(calls: string[]): ExecutorDaemon {
+    let looks = 0
+    return {
+      raw: (async (method: string, p: string) => {
+        if (method === "POST" && p.startsWith("/session?directory=")) {
+          calls.push("create")
+          return { status: 200, body: { id: "ses_run" } }
+        }
+        if (p.endsWith("/prompt")) {
+          calls.push("prompt")
+          return { status: 200, body: {} }
+        }
+        if (p === "/api/session/active")
+          return { status: 200, body: { data: looks++ === 0 ? { ses_run: {} } : {} } }
+        if (p.endsWith("/context"))
+          return {
+            status: 200,
+            body: { data: [{ type: "assistant", time: { completed: 1 }, content: [{ type: "text", text: "Done." }] }] },
+          }
+        return { status: 404 }
+      }) as ExecutorDaemon["raw"],
+    }
+  }
+
+  async function withFile(bytes: number) {
+    const dir = await mkdtemp(path.join(tmpdir(), "exec-out-"))
+    const file = path.join(dir, "brief.docx")
+    await writeFile(file, Buffer.alloc(bytes, 1))
+    return { dir, file }
+  }
+
+  const announce = (file: string) => () => [
+    { sessionID: "ses_run", id: "eng_1", name: "brief.docx", mime: "application/octet-stream", size: 0, source: "share" as const, path: file },
+  ]
+
+  const results = async (
+    chat: ReturnType<typeof fakeChat>["chat"],
+    calls: string[],
+    attachments: () => ReturnType<ReturnType<typeof announce>>,
+  ) => {
+    root = await mkdtemp(path.join(tmpdir(), "exec-"))
+    return new ExecutorRunner(chat, answering(calls), quiet, {
+      pollMs: 1,
+      beatMs: 60_000,
+      interruptWaitMs: 50,
+      installed: async () => installed,
+      runRoot: async () => root,
+      attachments,
+    })
+  }
+
+  test("a finished run uploads its announced file and finishes completed", async () => {
+    await machine()
+    const out = await withFile(10)
+    const server = fakeChat()
+    const uploads: { version: number; id: string; size: number }[] = []
+    server.chat.executorUpload = async (auth, file) => {
+      server.calls.push("upload")
+      uploads.push({ version: auth.version, id: file.engineAttachmentId, size: file.bytes.length })
+      return { attachmentId: "att_1", duplicate: false, version: auth.version + 1 }
+    }
+    await wakeAndSettle(await results(server.chat, server.calls, announce(out.file)))
+    expect(server.calls).toEqual([
+      "claim",
+      "create",
+      "beat working v3",
+      "prompt",
+      "beat finishing v4",
+      "upload",
+      "finish done",
+    ])
+    expect(uploads).toEqual([{ version: 5, id: "eng_1", size: 10 }])
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "done", text: "Done.", files: ["att_1"] }])
+    expect((await journal()).runs).toEqual({})
+    await rm(out.dir, { recursive: true, force: true })
+  })
+
+  test("a lost upload answer or a moved version is sent again with the same id", async () => {
+    await machine()
+    const out = await withFile(10)
+    const server = fakeChat()
+    const uploads: { version: number; id: string }[] = []
+    const answers: (Error | undefined)[] = [
+      new Error("socket hang up"),
+      new ChatError(409, "moved", { statusCode: 409, code: "moved", message: "moved", version: 8 }),
+    ]
+    server.chat.executorUpload = async (auth, file) => {
+      uploads.push({ version: auth.version, id: file.engineAttachmentId })
+      const next = answers.shift()
+      if (next) throw next
+      return { attachmentId: "att_1", duplicate: true, version: auth.version + 1 }
+    }
+    await wakeAndSettle(await results(server.chat, server.calls, announce(out.file)))
+    expect(uploads).toEqual([
+      { version: 5, id: "eng_1" },
+      { version: 5, id: "eng_1" },
+      { version: 8, id: "eng_1" },
+    ])
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "done", text: "Done.", files: ["att_1"] }])
+    await rm(out.dir, { recursive: true, force: true })
+  })
+
+  test("a result file over the run's file limit is omitted without being read", async () => {
+    await machine()
+    const out = await withFile(claim.limits.maxFileBytes + 1)
+    const server = fakeChat()
+    let uploaded = 0
+    server.chat.executorUpload = async () => {
+      uploaded += 1
+      return { attachmentId: "att_1", duplicate: false, version: 1 }
+    }
+    await wakeAndSettle(await results(server.chat, server.calls, announce(out.file)))
+    expect(uploaded).toBe(0)
+    expect(server.finishes).toEqual([
+      {
+        completionVersion: 1,
+        status: "done",
+        text: "Done.",
+        omitted: [{ name: "brief.docx", reason: "too large for this run" }],
+      },
+    ])
+    await rm(out.dir, { recursive: true, force: true })
+  })
+
+  test("a finish the server did not get stays in the journal and is sent again on a tick", async () => {
+    await machine()
+    const server = fakeChat()
+    let fail = true
+    server.chat.executorFinish = async (auth, body) => {
+      server.calls.push(`finish ${body.status} v${auth.version}`)
+      if (fail) throw new Error("offline")
+      server.finishes.push(body)
+    }
+    const r = await results(server.chat, server.calls, () => [])
+    await wakeAndSettle(r)
+    expect(server.calls.at(-1)).toBe("finish done v5")
+    const kept = (await journal()).runs[RUN] as { finish?: FinishRequest; version?: number }
+    expect(kept).toMatchObject({ version: 5, finish: { completionVersion: 1, status: "done", text: "Done." } })
+
+    fail = false
+    await r.tick()
+    expect(server.calls.at(-1)).toBe("finish done v5")
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "done", text: "Done." }])
+    expect((await journal()).runs).toEqual({})
   })
 })

@@ -38,6 +38,7 @@ import {
   type FinishRequest,
   type RunInput,
   type SessionRunMetadata,
+  type UploadResult,
 } from "./executor-contract"
 import type { Attachment } from "./forward"
 import { EVERY_MS, NO_ANSWER, READ_ONLY, outcome } from "./hive"
@@ -55,6 +56,8 @@ const SETTLE_TRIES = 30
 const TEXT_MAX = 400_000
 const ERROR_MAX = 2_000
 const OMITTED_MAX = 50
+/** E8 sends per result file when an answer may have been lost or the version moved. */
+const UPLOAD_TRIES = 3
 
 export type ExecutorDaemon = Pick<DaemonApi, "raw">
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
@@ -99,15 +102,20 @@ export function executorPath(): string {
   return path.join(deskHome(), ".redrob", "desk", EXECUTOR_JOURNAL)
 }
 
+/**
+ * The journal's runs; no file is an empty journal. An unreadable or malformed file throws, so no run is
+ * claimed and no entry is rewritten until the saved run keys can be read again.
+ */
 async function readEntries(): Promise<Record<string, ExecutorJournalEntry>> {
-  try {
-    const value = JSON.parse(await readFile(executorPath(), "utf8")) as { runs?: unknown }
-    return typeof value.runs === "object" && value.runs !== null
-      ? (value.runs as Record<string, ExecutorJournalEntry>)
-      : {}
-  } catch {
-    return {}
-  }
+  const text = await readFile(executorPath(), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined
+    throw error
+  })
+  if (text === undefined) return {}
+  const value = JSON.parse(text) as { runs?: unknown } | null
+  if (typeof value?.runs !== "object" || value.runs === null || Array.isArray(value.runs))
+    throw new Error(`the run journal ${executorPath()} is not readable`)
+  return value.runs as Record<string, ExecutorJournalEntry>
 }
 
 let writing: Promise<unknown> = Promise.resolve()
@@ -237,6 +245,21 @@ async function checkFolders(folder: string, assets: string, target: string): Pro
   if (!(await isOwnFolder(folder)) || !(await isOwnFolder(assets))) throw new ImportError("the run folder changed")
   if (!same(path.dirname(assets), folder) || !same(path.dirname(target), assets))
     throw new ImportError("the run folder changed")
+}
+
+/** A regular file's bytes, read through one handle; undefined when it is over `max` bytes. */
+async function readCapped(file: string, max: number): Promise<Uint8Array | undefined> {
+  const handle = await open(file, "r")
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new Error("not a regular file")
+    if (info.size > max) return undefined
+    const bytes = new Uint8Array(info.size)
+    const { bytesRead } = await handle.read(bytes, 0, info.size, 0)
+    return bytes.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
 }
 
 async function fileHash(file: string): Promise<string> {
@@ -478,7 +501,21 @@ export class ExecutorRunner {
   /** A `desk.run` wake (relay sender only, checked by the caller): claim the run and start it. */
   async wake(wake: DeskRunPayload): Promise<void> {
     const id = wake.runId
-    if (active.has(id) || (await readEntries())[id]) return
+    // Reserved before the first await, so a second wake for the same run cannot reach the claim too.
+    if (active.has(id)) return
+    active.add(id)
+    let started = false
+    try {
+      started = await this.claimAndRun(wake)
+    } finally {
+      if (!started) active.delete(id)
+    }
+  }
+
+  /** The wake after its run id is reserved; true when the run started (it then releases the id itself). */
+  private async claimAndRun(wake: DeskRunPayload): Promise<boolean> {
+    const id = wake.runId
+    if ((await readEntries())[id]) return false
     let installed = await this.installed(wake.skill)
     if (installed?.digest !== wake.digest) {
       // One re-pull of the skill indexes (redrob skill/discovery.ts installs the published archive), then look again.
@@ -490,10 +527,9 @@ export class ExecutorRunner {
     if (installed?.digest !== wake.digest) {
       // The nonce window is short; U2r re-issues once the package is here.
       this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here; wake dropped`)
-      return
+      return false
     }
     const self = await machine()
-    active.add(id)
     let claim: ClaimResult
     try {
       await setEntry(id, { at: Date.now(), version: 0, digest: installed.digest })
@@ -513,10 +549,9 @@ export class ExecutorRunner {
         secret: claim.executorSecret,
       })
     } catch (error) {
-      active.delete(id)
       if (settled(error)) await dropEntry(id).catch(() => undefined)
       this.log.warn(`executor: claim of ${id} failed: ${message(error)}`)
-      return
+      return false
     }
     this.log.info(`executor: running ${id}`)
     const auth: ExecutorAuth = {
@@ -526,11 +561,14 @@ export class ExecutorRunner {
       version: claim.version,
       packageDigest: claim.packageDigest,
     }
-    const going = this.run(claim, auth, self).finally(() => {
-      active.delete(id)
-      this.running.delete(going)
-    })
+    const going = this.run(claim, auth, self)
+      .catch((error) => this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`))
+      .finally(() => {
+        active.delete(id)
+        this.running.delete(going)
+      })
     this.running.add(going)
+    return true
   }
 
   private async run(claim: ClaimResult, auth: ExecutorAuth, self: Machine): Promise<void> {
@@ -539,7 +577,13 @@ export class ExecutorRunner {
     try {
       result = self.access === "read_only" ? { status: "failed", error: READ_ONLY } : await this.execute(claim, state)
     } catch (error) {
-      result = state.ending ? await this.stopped(state) : { status: "failed", error: message(error) }
+      if (state.ending) result = await this.stopped(state)
+      else if (state.sessionId && !(await this.interrupt(state.sessionId).catch(() => false))) {
+        // The session may still be running with the user's rights: the entry stays and recovery
+        // interrupts and confirms before the run is failed.
+        this.log.warn(`executor: run ${claim.id} failed and its session did not stop yet: ${message(error)}`)
+        return
+      } else result = { status: "failed", error: message(error) }
     } finally {
       if (state.timer) clearInterval(state.timer)
     }
@@ -606,7 +650,7 @@ export class ExecutorRunner {
     state.timer = undefined
     await this.beat(state, "finishing")
     if (state.ending) return this.stopped(state)
-    const uploads = await this.upload(state)
+    const uploads = await this.upload(state, claim.limits.maxFileBytes)
     if (state.ending) return this.stopped(state)
     return {
       status: out.status,
@@ -745,8 +789,12 @@ export class ExecutorRunner {
     return undefined
   }
 
-  /** E8 for the session's announced files: at most 12, each once; the rest are listed as omitted. */
-  private async upload(state: Running): Promise<Pick<FinishRequest, "files" | "omitted">> {
+  /**
+   * E8 for the session's announced files: at most 12, each once; the rest are listed as omitted. A file over
+   * the run's `maxFileBytes` is omitted before it is read. An answer that may have been lost (offline, 5xx)
+   * or a `moved` version is sent again with the same `engineAttachmentId`, which E8 answers idempotently.
+   */
+  private async upload(state: Running, maxFileBytes: number): Promise<Pick<FinishRequest, "files" | "omitted">> {
     const files: string[] = []
     const omitted: { name: string; reason: string }[] = []
     const announced = this.options.attachments?.(state.sessionId!) ?? []
@@ -757,12 +805,28 @@ export class ExecutorRunner {
         continue
       }
       try {
-        const bytes = new Uint8Array(await readFile(attachment.path))
-        const uploaded = await this.chat.executorUpload(state.auth, {
-          name: attachment.name,
-          bytes,
-          engineAttachmentId: attachment.id,
-        })
+        const bytes = await readCapped(attachment.path, maxFileBytes)
+        if (!bytes) {
+          omitted.push({ name: attachment.name, reason: "too large for this run" })
+          continue
+        }
+        let uploaded: UploadResult
+        for (let attempt = 1; ; attempt++) {
+          try {
+            uploaded = await this.chat.executorUpload(state.auth, {
+              name: attachment.name,
+              bytes,
+              engineAttachmentId: attachment.id,
+            })
+            break
+          } catch (error) {
+            const moved = error instanceof ChatError && error.status === 409 && error.conflict?.code === "moved"
+            const lost = !(error instanceof ChatError) || error.status >= 500 || error.status === 429
+            if (!(moved || lost) || attempt >= UPLOAD_TRIES || state.ending) throw error
+            if (moved) this.conflict(state, error)
+            else await Bun.sleep(this.pollMs * attempt)
+          }
+        }
         state.auth = { ...state.auth, version: uploaded.version }
         files.push(uploaded.attachmentId)
       } catch (error) {

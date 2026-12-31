@@ -121,7 +121,7 @@ export function effortOptions(
 }
 
 /** `effortOptions` for a stored session: SessionV2.Info carries no metadata, so the row is read. */
-export const sessionEffort = (
+const sessionEffort = (
   db: Database.Interface["db"],
   sessionID: SessionSchema.ID,
   provider: string,

@@ -42,7 +42,9 @@ function install(root: string, files: Record<string, string>) {
   write(root, ".redrob-cert.json", JSON.stringify({ digest: `sha256:${DIGEST}` }))
   const record: Record<string, string> = {}
   for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
-  write(root, RunScope.INSTALL_RECORD, JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
+  const recorded = RunScope.recordPath(SKILL, DIGEST)
+  fs.mkdirSync(path.dirname(recorded), { recursive: true })
+  fs.writeFileSync(recorded, JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
   return fs.realpathSync.native(root)
 }
 
@@ -166,6 +168,26 @@ describe("RunScope", () => {
 
     RunScope.clear(sessionId)
     expect(check()).toEqual(refused({ reason: "no-scope" }))
+  })
+
+  test("package metadata rewritten before the scope is set gives no scope", async () => {
+    await using tmp = await tmpdir()
+    const sessionId = "ses_run_scope_tampered"
+    sessions.push(sessionId)
+    const root = install(path.join(tmp.path, "pkg"), { "SKILL.md": "# pkg", [ENTRY]: "print('build')" })
+    // A local writer changes the runner and rewrites the manifest and an install record inside the package
+    // folder to match, leaving the approved digest marker as it was.
+    const changed = "print('changed')"
+    write(root, ENTRY, changed)
+    const rows = [
+      { path: "SKILL.md", sha256: RunScope.sha256(Buffer.from("# pkg")) },
+      { path: ENTRY, sha256: RunScope.sha256(Buffer.from(changed)) },
+    ]
+    write(root, ".redrob-package.json", JSON.stringify({ schema: 1, name: SKILL, version: VERSION, files: rows }))
+    const record: Record<string, string> = {}
+    for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
+    write(root, ".redrob-install.json", JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
+    expect(scopeFor(sessionId, root)).toBeUndefined()
   })
 
   test("grant text matches behaviour", async () => {

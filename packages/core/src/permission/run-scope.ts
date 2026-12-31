@@ -3,6 +3,7 @@ export * as RunScope from "./run-scope"
 import path from "path"
 import { createHash } from "crypto"
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "fs"
+import { Global } from "../global"
 import { MobileProfile } from "./mobile"
 
 /**
@@ -19,12 +20,13 @@ import { MobileProfile } from "./mobile"
 export const INSTALL_ENTRIES: readonly string[] = [".redrob-package.json", ".redrob-version", ".redrob-cert.json"]
 
 /**
- * The install record the engine writes beside the installed package files (skill/discovery.ts):
- * `{schema: 1, digest, files: {<install entry>: sha256}}`. It and `.redrob-digest` are in the scope
- * too, with the hashes they had when the scope was set.
+ * The install record the engine writes at install from the verified archive (skill/discovery.ts):
+ * `{schema: 1, digest, files: {<install entry>: sha256}}`. It lives in the engine's own data folder, never
+ * inside the package folder, so editing the package folder cannot also edit the hashes it is checked against.
  */
-export const INSTALL_RECORD = ".redrob-install.json"
-/** The installed archive digest (`sha256:<hex>`), written by the install. */
+export const recordPath = (skill: string, digest: string) =>
+  path.join(Global.Path.data, "skill-installs", skill, `${bare(digest)}.json`)
+/** The installed archive digest (`sha256:<hex>`), written by the install; in the scope with its hash when set. */
 export const DIGEST_FILE = ".redrob-digest"
 const MANIFEST = ".redrob-package.json"
 
@@ -74,21 +76,19 @@ function read(file: string): Buffer | undefined {
 }
 
 /**
- * The install-time entries of a package root with their recorded hashes, plus the record and the digest
- * file as they are now. Undefined when the record is missing, unreadable or names another archive.
+ * The install-time entries of a package root with the hashes in the engine's install record, plus the digest
+ * file as it is now. Undefined when the record is missing, unreadable or names another archive.
  */
-export function installFiles(root: string, digest: string): Map<string, string> | undefined {
-  const raw = read(path.join(root, INSTALL_RECORD))
+export function installFiles(skill: string, root: string, digest: string): Map<string, string> | undefined {
+  if (!/^[0-9a-f]{64}$/.test(bare(digest))) return
+  const raw = read(recordPath(skill, digest))
   const stamp = read(path.join(root, DIGEST_FILE))
   if (raw === undefined || stamp === undefined || bare(stamp.toString("utf8").trim()) !== bare(digest)) return
   try {
     const record = JSON.parse(raw.toString("utf8")) as { schema?: unknown; digest?: unknown; files?: unknown }
     if (record.schema !== 1 || typeof record.digest !== "string" || bare(record.digest) !== bare(digest)) return
     if (typeof record.files !== "object" || record.files === null) return
-    const files = new Map<string, string>([
-      [key(INSTALL_RECORD), sha256(raw)],
-      [key(DIGEST_FILE), sha256(stamp)],
-    ])
+    const files = new Map<string, string>([[key(DIGEST_FILE), sha256(stamp)]])
     for (const [name, hash] of Object.entries(record.files as Record<string, unknown>)) {
       if (!INSTALL_ENTRIES.includes(name) || typeof hash !== "string") return
       files.set(key(name), hash.toLowerCase())
@@ -111,7 +111,7 @@ export function fromPackage(input: {
   readonly root: string
   readonly entries: Iterable<string>
 }): Scope | undefined {
-  const install = installFiles(input.root, input.digest)
+  const install = installFiles(input.skill, input.root, input.digest)
   const raw = read(path.join(input.root, MANIFEST))
   if (install === undefined || raw === undefined || sha256(raw) !== install.get(key(MANIFEST))) return
   try {
@@ -142,7 +142,8 @@ export function fromPackage(input: {
  */
 export function set(scope: Scope): void {
   const files = new Map([...scope.files].map(([name, hash]) => [key(name), hash.toLowerCase()] as const))
-  for (const [name, hash] of installFiles(scope.root, scope.digest) ?? []) if (!files.has(name)) files.set(name, hash)
+  for (const [name, hash] of installFiles(scope.skill, scope.root, scope.digest) ?? [])
+    if (!files.has(name)) files.set(name, hash)
   MobileProfile.scopes().set(scope.sessionId, {
     ...scope,
     digest: bare(scope.digest),

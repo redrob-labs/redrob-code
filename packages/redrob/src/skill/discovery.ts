@@ -213,13 +213,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
         if (cert !== undefined) yield* fs.writeFileString(path.join(staging, ".redrob-cert.json"), cert)
         // Install record (SPEC-P1-P5 v4, section 6.5): hashes of the installed bytes of the generated files,
         // so a hand-off run scope can tell when any of them changed after install (permission/run-scope.ts).
+        // It goes to the engine's data folder, outside the package folder a local writer could edit.
         const record: Record<string, string> = {}
         for (const name of RunScope.INSTALL_ENTRIES) {
           const bytes = yield* fs.readFile(path.join(staging, name)).pipe(Effect.orElseSucceed(() => undefined))
           if (bytes !== undefined) record[name] = RunScope.sha256(bytes)
         }
-        yield* fs.writeFileString(
-          path.join(staging, RunScope.INSTALL_RECORD),
+        yield* fs.writeWithDirs(
+          RunScope.recordPath(skill.name, pkg.digest),
           JSON.stringify({ schema: 1, digest: pkg.digest.replace(/^sha256:/, ""), files: record }),
         )
         yield* activate(fs, root, staging, true)

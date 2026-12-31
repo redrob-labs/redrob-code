@@ -101,7 +101,8 @@ async function installPackage(): Promise<InstalledPackage> {
   await writeFile(path.join(root, ".redrob-version"), "1.0.0")
   await writeFile(path.join(root, ".redrob-digest"), `sha256:${DIGEST}`)
   const record = { ".redrob-package.json": sha(manifest), ".redrob-version": sha("1.0.0") }
-  await writeFile(path.join(root, ".redrob-install.json"), JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
+  await mkdir(path.dirname(RunScope.recordPath("kbd", DIGEST)), { recursive: true })
+  await writeFile(RunScope.recordPath("kbd", DIGEST), JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
   return { root, digest: DIGEST, version: "1.0.0" }
 }
 
@@ -142,11 +143,10 @@ describe("desk executor wiring", () => {
     const scope = seen[0]!
     expect(scope).toBeDefined()
     expect([...scope.entries]).toEqual([RunScope.key("scripts/run.py")])
-    // Manifest files plus the install-time entries, the record and the digest file.
+    // Manifest files plus the install-time entries and the digest file; the record lives outside the package.
     expect([...scope.files.keys()].sort()).toEqual(
       [
         ".redrob-digest",
-        ".redrob-install.json",
         ".redrob-package.json",
         ".redrob-version",
         "SKILL.md",
