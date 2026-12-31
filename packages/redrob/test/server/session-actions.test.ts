@@ -115,12 +115,14 @@ describe("session action routes", () => {
           const refused = yield* requestInDirectory(`/session/${session.id}`, test.directory, {
             method: "PATCH",
             headers,
-            body: JSON.stringify({ metadata: { redrob: next } }),
+            body: JSON.stringify({ title: "renamed", metadata: { redrob: next } }),
           })
-          expect(refused.status).not.toBe(200)
+          expect(refused.status).toBe(400)
         }
         const fetched = yield* requestInDirectory(`/session/${session.id}`, test.directory)
-        expect(((yield* fetched.json) as SessionNs.Info).metadata).toEqual({ redrob, tag: "x" })
+        const unchanged = (yield* fetched.json) as SessionNs.Info
+        expect(unchanged.metadata).toEqual({ redrob, tag: "x" })
+        expect(unchanged.title).toBe(session.title)
 
         yield* SessionNs.Service.use((svc) => svc.remove(session.id).pipe(Effect.ignore))
       }),

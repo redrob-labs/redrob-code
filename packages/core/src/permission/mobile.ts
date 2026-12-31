@@ -30,6 +30,7 @@ export * as MobileProfile from "./mobile"
 import os from "os"
 import path from "path"
 import { realpathSync, statSync } from "fs"
+import { Effect } from "effect"
 import { isReadOnlyCommand, isSandboxDestructive } from "./readonly"
 import type { Scope } from "./run-scope"
 
@@ -146,8 +147,9 @@ export function bumpEpoch(sessionID: string): void {
   for (const listener of value.listeners) {
     try {
       listener(sessionID)
-    } catch {
-      // A failing listener must not undo the grant.
+    } catch (cause) {
+      // A failing listener must not undo the grant, but the sweep failure must remain diagnosable.
+      Effect.runFork(Effect.logWarning("permission grant listener failed", { sessionID, cause }))
     }
   }
 }

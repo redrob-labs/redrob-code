@@ -56,6 +56,7 @@ const SETTLE_TRIES = 30
 const TEXT_MAX = 400_000
 const ERROR_MAX = 2_000
 const OMITTED_MAX = 50
+const OMITTED_NAME_MAX = 200
 /** E8 sends per result file when an answer may have been lost or the version moved. */
 const UPLOAD_TRIES = 3
 
@@ -197,7 +198,10 @@ export function safeName(name: string, taken: Set<string>, max: number = IMPORT_
   let stem = dot > 0 ? clean.slice(0, dot) : clean
   const ext = dot > 0 ? clean.slice(dot) : ""
   if (RESERVED.test(stem.split(".")[0] ?? "")) stem = `_${stem}`
-  const fit = (s: string, suffix: string) => s.slice(0, Math.max(1, max - ext.length - suffix.length)) + suffix + ext
+  const fit = (s: string, suffix: string) => {
+    const room = Math.max(1, max - [...ext].length - [...suffix].length)
+    return [...s].slice(0, room).join("") + suffix + ext
+  }
   let candidate = fit(stem, "")
   for (let n = 2; taken.has(candidate.toLowerCase()); n++) candidate = fit(stem, ` (${n})`)
   taken.add(candidate.toLowerCase())
@@ -495,7 +499,12 @@ export class ExecutorRunner {
       }
       await patchEntry(id, { interrupted: true })
     }
-    await this.report(auth, { completionVersion: 1, status: "failed", error: INTERRUPTED_TEXT })
+    await this.report(auth, {
+      completionVersion: 1,
+      status: "failed",
+      text: INTERRUPTED_TEXT,
+      error: INTERRUPTED_TEXT,
+    })
   }
 
   /** A `desk.run` wake (relay sender only, checked by the caller): claim the run and start it. */
@@ -607,7 +616,6 @@ export class ExecutorRunner {
       url: async (attachmentId) => (await this.chat.executorInputUrl(state.auth, attachmentId)).url,
       fetch: this.options.fetch,
     })
-    if (state.ending) return this.stopped(state)
 
     const metadata: SessionRunMetadata = {
       runId: claim.id,
@@ -676,6 +684,7 @@ export class ExecutorRunner {
         digest: pkg.digest,
         root: pkg.root,
         entries: [claim.skill.entry],
+        maxScriptRuns: claim.limits.maxScriptRuns,
       })
       if (scope) RunScope.set(scope)
       else this.log.warn(`executor: ${claim.skill.name} install record does not match; its scripts will ask`)
@@ -764,9 +773,11 @@ export class ExecutorRunner {
     if (!(error instanceof ChatError)) return void this.log.warn(`executor: beat failed: ${message(error)}`)
     if (error.status === 401) state.ending = "unauthorized"
     else if (error.status === 404) state.ending = "machine"
-    else if (error.status === 409 && error.conflict?.code === "moved" && typeof error.conflict.version === "number")
+    else if (error.status === 409 && error.conflict?.code === "moved" && typeof error.conflict.version === "number") {
       state.auth = { ...state.auth, version: error.conflict.version }
-    else if (error.status === 409 && error.conflict?.code === "machine") state.ending = "machine"
+      if (error.conflict.cancelRequested || (error.conflict.status && finalStatus(error.conflict.status)))
+        state.ending = "cancelled"
+    } else if (error.status === 409 && error.conflict?.code === "machine") state.ending = "machine"
     else if (error.status === 409) state.ending = "cancelled"
     else this.log.warn(`executor: beat failed: ${message(error)}`)
   }
@@ -797,17 +808,19 @@ export class ExecutorRunner {
   private async upload(state: Running, maxFileBytes: number): Promise<Pick<FinishRequest, "files" | "omitted">> {
     const files: string[] = []
     const omitted: { name: string; reason: string }[] = []
+    const omit = (name: string, reason: string) =>
+      omitted.push({ name: [...name].slice(0, OMITTED_NAME_MAX).join(""), reason })
     const announced = this.options.attachments?.(state.sessionId!) ?? []
     for (const [index, attachment] of announced.entries()) {
       if (state.ending) break
       if (index >= MAX_RESULT_FILES) {
-        omitted.push({ name: attachment.name, reason: `over the ${MAX_RESULT_FILES}-file limit` })
+        omit(attachment.name, `over the ${MAX_RESULT_FILES}-file limit`)
         continue
       }
       try {
         const bytes = await readCapped(attachment.path, maxFileBytes)
         if (!bytes) {
-          omitted.push({ name: attachment.name, reason: "too large for this run" })
+          omit(attachment.name, "too large for this run")
           continue
         }
         let uploaded: UploadResult
@@ -833,7 +846,7 @@ export class ExecutorRunner {
         if (error instanceof ChatError && error.status === 409) {
           this.conflict(state, error)
           if (!state.ending) {
-            omitted.push({ name: attachment.name, reason: "the run moved on; try again" })
+            omit(attachment.name, "the run moved on; try again")
             continue
           }
           break
@@ -848,7 +861,7 @@ export class ExecutorRunner {
             : error instanceof ChatError && error.status === 400
               ? "looks like it holds a secret"
               : "the upload failed"
-        omitted.push({ name: attachment.name, reason })
+        omit(attachment.name, reason)
       }
     }
     return {
@@ -872,6 +885,10 @@ export class ExecutorRunner {
           continue
         }
         if (settled(error)) break
+        if (error instanceof ChatError && error.status === 400) {
+          this.log.warn(`executor: finishing run ${auth.runId} was refused: ${message(error)}`)
+          break
+        }
         await patchEntry(auth.runId, { version: current.version, finish })
         this.log.warn(`executor: finishing run ${auth.runId} failed, will retry: ${message(error)}`)
         return false

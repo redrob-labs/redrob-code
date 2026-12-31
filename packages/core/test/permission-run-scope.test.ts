@@ -99,11 +99,11 @@ describe("RunScope", () => {
     }
 
     expect(check()).toEqual(refused({ reason: "no-scope" }))
-    const before = RunScope.epoch(sessionId)
+    const before = MobileProfile.grantEpoch(sessionId)
     const scope = scopeFor(sessionId, root)
     expect(scope).toBeDefined()
     RunScope.set(scope!)
-    expect(RunScope.epoch(sessionId)).toBe(before + 1)
+    expect(MobileProfile.grantEpoch(sessionId)).toBe(before + 1)
 
     // The runner runs; a changed or extra script, a listed non-entry, an install alias and another skill ask.
     expect(check()).toEqual({ ok: true })
@@ -166,7 +166,7 @@ describe("RunScope", () => {
     expect(decide({ scope: false, auto: false, cwd })).toBe("ask")
     expect(decide({ scope: true, auto: false, cwd: tmp.path })).toBe("ask")
 
-    RunScope.clear(sessionId)
+    MobileProfile.clearGrant(sessionId)
     expect(check()).toEqual(refused({ reason: "no-scope" }))
   })
 
@@ -184,9 +184,6 @@ describe("RunScope", () => {
       { path: ENTRY, sha256: RunScope.sha256(Buffer.from(changed)) },
     ]
     write(root, ".redrob-package.json", JSON.stringify({ schema: 1, name: SKILL, version: VERSION, files: rows }))
-    const record: Record<string, string> = {}
-    for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
-    write(root, ".redrob-install.json", JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
     expect(scopeFor(sessionId, root)).toBeUndefined()
   })
 
@@ -218,7 +215,7 @@ describe("RunScope", () => {
     })
     MobileProfile.mark(sessionID, "edits")
     expect(MobileProfile.grant(sessionID, folder)).toBe(true)
-    RunScope.set(scopeFor(sessionID, root)!)
+    RunScope.set({ ...scopeFor(sessionID, root)!, maxScriptRuns: 60 })
     MobileProfile.skillState(sessionID).loaded.add(SKILL)
 
     const decisions: Array<{ action: string; effect: string }> = []
@@ -272,19 +269,21 @@ describe("RunScope", () => {
         ],
       ],
     )
-    const result = await Effect.gen(function* () {
-      return yield* executeTool(yield* ToolRegistry.Service, {
-        sessionID,
-        ...toolIdentity,
-        call: {
-          type: "tool-call",
-          id: "call-hostile",
-          name: "run_skill_script",
-          input: { skill: SKILL, script: ENTRY },
-        },
-      })
-    }).pipe(Effect.provide(graph), Effect.scoped, Effect.runPromise)
+    const run = (id: string) =>
+      Effect.gen(function* () {
+        return yield* executeTool(yield* ToolRegistry.Service, {
+          sessionID,
+          ...toolIdentity,
+          call: {
+            type: "tool-call",
+            id,
+            name: "run_skill_script",
+            input: { skill: SKILL, script: ENTRY },
+          },
+        })
+      }).pipe(Effect.provide(graph), Effect.scoped, Effect.runPromise)
 
+    const result = await run("call-hostile")
     expect(JSON.stringify(result)).toContain("done")
     for (const [name, text] of [
       ["file.txt", "file"],
@@ -293,8 +292,22 @@ describe("RunScope", () => {
       ["installed.txt", "installed"],
     ])
       expect(fs.readFileSync(path.join(outside, name), "utf8")).toBe(text)
-    // One decision for the whole run, and it did not ask.
-    expect(decisions).toEqual([{ action: "run_skill_script", effect: "allow" }])
+    // The real tool admits scoped calls 41 through 60, asks on call 61, and asks when the entry changed.
+    MobileProfile.skillState(sessionID).runs = 59
+    await run("call-sixty")
+    MobileProfile.skillState(sessionID).runs = 60
+    await run("call-sixty-one")
+    const original = fs.readFileSync(path.join(root, ENTRY))
+    fs.appendFileSync(path.join(root, ENTRY), "\n# changed")
+    MobileProfile.skillState(sessionID).runs = 0
+    await run("call-changed")
+    fs.writeFileSync(path.join(root, ENTRY), original)
+    expect(decisions).toEqual([
+      { action: "run_skill_script", effect: "allow" },
+      { action: "run_skill_script", effect: "allow" },
+      { action: "run_skill_script", effect: "ask" },
+      { action: "run_skill_script", effect: "ask" },
+    ])
     // A separate shell call in the same session still asks, as do the installer and another tool.
     expect(MobileProfile.decide(sessionID, "bash", "pip install x", "ask")).toBe("ask")
     expect(MobileProfile.decide(sessionID, "edit", path.join(outside, "file.txt"), "ask")).toBe("ask")

@@ -40,6 +40,8 @@ export type Scope = {
   readonly root: string
   /** Entry points (package-relative, `/` separators) that run without asking. */
   readonly entries: ReadonlySet<string>
+  /** Script calls this run admits; absent only for legacy callers and defaults to 60. */
+  readonly maxScriptRuns?: number
   /** Package-relative path (NFC, `/`, case-folded on Windows) to SHA-256 hex. */
   readonly files: ReadonlyMap<string, string>
 }
@@ -101,7 +103,7 @@ export function installFiles(skill: string, root: string, digest: string): Map<s
 
 /**
  * The scope for an installed package: the manifest files with their hashes, plus the install entries.
- * Undefined when the root is not canonical or the manifest or install record does not fit `digest`.
+ * Undefined when the manifest or install record does not fit `digest`; `check` later refuses a non-canonical root.
  */
 export function fromPackage(input: {
   readonly sessionId: string
@@ -110,6 +112,7 @@ export function fromPackage(input: {
   readonly digest: string
   readonly root: string
   readonly entries: Iterable<string>
+  readonly maxScriptRuns?: number
 }): Scope | undefined {
   const install = installFiles(input.skill, input.root, input.digest)
   const raw = read(path.join(input.root, MANIFEST))
@@ -129,6 +132,7 @@ export function fromPackage(input: {
       digest: bare(input.digest),
       root: input.root,
       entries: new Set([...input.entries].map((entry) => key(entry))),
+      maxScriptRuns: input.maxScriptRuns,
       files,
     }
   } catch {
@@ -156,16 +160,6 @@ export function set(scope: Scope): void {
 /** The session's scope, if any. */
 export function get(sessionId: string): Scope | undefined {
   return MobileProfile.scopes().get(sessionId)
-}
-
-/** Drops the session's scope (with the folder grant). */
-export function clear(sessionId: string): void {
-  MobileProfile.scopes().delete(sessionId)
-}
-
-/** The session's grant epoch: bumped by every folder grant and scope set. */
-export function epoch(sessionId: string): number {
-  return MobileProfile.grantEpoch(sessionId)
 }
 
 type Walk = { readonly files: Map<string, string>; readonly dirs: Set<string> } | { readonly link: string }

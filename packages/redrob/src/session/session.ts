@@ -468,6 +468,14 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
   sessionID: SessionID,
 }) {}
 
+export class RunMetadataError extends Schema.TaggedErrorClass<RunMetadataError>()("SessionRunMetadataError", {
+  field: Schema.String,
+}) {
+  override get message() {
+    return `Session metadata field redrob.${this.field} cannot change`
+  }
+}
+
 export type NotFound = NotFoundError
 
 export interface Interface {
@@ -489,7 +497,7 @@ export interface Interface {
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
   readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
-  readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
+  readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void, RunMetadataError>
   readonly setAgentModel: (input: {
     sessionID: SessionID
     agent: string
@@ -880,8 +888,7 @@ const layer: Layer.Layer<
         | undefined
       const after = input.metadata.redrob as Record<string, unknown> | undefined
       for (const key of IMMUTABLE_RUN_FIELDS)
-        if (after?.[key] !== before?.[key])
-          return yield* Effect.die(new Error(`Session metadata field redrob.${key} cannot change`))
+        if (after?.[key] !== before?.[key]) return yield* new RunMetadataError({ field: key })
       yield* patch(input.sessionID, { metadata: input.metadata, time: { updated: Date.now() } }).pipe(Effect.orDie)
     })
 

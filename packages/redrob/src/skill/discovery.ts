@@ -193,7 +193,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
       const digest = yield* fs
         .readFileStringSafe(path.join(root, ".redrob-digest"))
         .pipe(Effect.orElseSucceed(() => undefined))
-      if (current === version && digest === pkg.digest && (yield* fs.existsSafe(path.join(root, "SKILL.md")))) return
+      if (
+        current === version &&
+        digest === pkg.digest &&
+        (yield* fs.existsSafe(path.join(root, "SKILL.md"))) &&
+        (yield* fs.existsSafe(RunScope.recordPath(skill.name, pkg.digest)))
+      )
+        return
 
       const staging = `${root}.tmp-${crypto.randomUUID()}`
       yield* Effect.gen(function* () {

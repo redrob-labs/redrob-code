@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { RunScope } from "@redrob-code/core/permission/run-scope"
+import { MobileProfile } from "@redrob-code/core/permission/mobile"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "../../src/desk/auth"
 import { ExecutorRunner, executorPath, type ExecutorDaemon, type InstalledPackage } from "../../src/desk/executor"
@@ -118,7 +119,7 @@ const options = async (extra: ConstructorParameters<typeof ExecutorRunner>[3] = 
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) cleanup()
-  RunScope.clear(SESSION)
+  MobileProfile.clearGrant(SESSION)
   await rm(executorPath(), { force: true })
   await rm(settingsPath(), { force: true })
   for (const dir of dirs) await rm(dir, { recursive: true, force: true })
@@ -143,6 +144,7 @@ describe("desk executor wiring", () => {
     const scope = seen[0]!
     expect(scope).toBeDefined()
     expect([...scope.entries]).toEqual([RunScope.key("scripts/run.py")])
+    expect(scope.maxScriptRuns).toBe(60)
     // Manifest files plus the install-time entries and the digest file; the record lives outside the package.
     expect([...scope.files.keys()].sort()).toEqual(
       [
@@ -158,7 +160,7 @@ describe("desk executor wiring", () => {
     expect(RunScope.check(SESSION, "kbd", "scripts/run.py", false)).toEqual({ ok: true })
 
     // An install record that does not fit the manifest: no scope, so every package script asks.
-    RunScope.clear(SESSION)
+    MobileProfile.clearGrant(SESSION)
     await writeFile(path.join(pkg.root, ".redrob-package.json"), "{}")
     seen.length = 0
     await runOnce(r)

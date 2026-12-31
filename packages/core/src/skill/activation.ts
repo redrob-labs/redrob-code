@@ -125,7 +125,11 @@ export const preload = Effect.fn("SkillActivation.preload")(function* (input: {
       text: loaded.output,
     })
     return true
-  }).pipe(Effect.catchCause(() => Effect.succeed(false)))
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("skill preload failed", { name: input.name, cause }).pipe(Effect.as(false)),
+    ),
+  )
 })
 
 /** A local line in the session (SPEC-P1-P5 v4, section 6.3 step 8): one synthetic message, as the preload's. */
@@ -159,6 +163,10 @@ function bridges(): Map<string, Bridge> {
 const folderKey = (directory: string) =>
   process.platform === "win32" ? path.resolve(directory).toLowerCase() : path.resolve(directory)
 
+const warnFallback = (operation: string, cause: unknown) => {
+  Effect.runFork(Effect.logWarning(`skill ${operation} bridge failed`, { cause }))
+}
+
 /** Registers the bridge of one location folder; returns its removal. */
 export function register(directory: string, bridge: Bridge): () => void {
   const map = bridges()
@@ -175,7 +183,12 @@ export function register(directory: string, bridge: Bridge): () => void {
  */
 export function preloadAt(directory: string, input: { readonly sessionID: string; readonly name: string }) {
   const bridge = bridges().get(folderKey(directory))
-  return bridge ? bridge.preload(input).catch(() => false) : Promise.resolve(false)
+  return bridge
+    ? bridge.preload(input).catch((cause) => {
+        warnFallback("preload", cause)
+        return false
+      })
+    : Promise.resolve(false)
 }
 
 /** Writes `note` into a session of the location of `directory`. False when that location is not built. */
@@ -184,7 +197,10 @@ export function noteAt(directory: string, input: { readonly sessionID: string; r
   return bridge
     ? bridge.note(input).then(
         () => true,
-        () => false,
+        (cause) => {
+          warnFallback("note", cause)
+          return false
+        },
       )
     : Promise.resolve(false)
 }

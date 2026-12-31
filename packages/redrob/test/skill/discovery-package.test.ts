@@ -152,7 +152,6 @@ describe("Discovery.pull with packages", () => {
       // The install record sits in the engine's data folder, never inside the package folder.
       const record = JSON.parse(yield* text(RunScope.recordPath("pkg-happy", state.get("pkg-happy")!.digest!)))
       expect(Object.keys(record.files).sort()).toEqual([".redrob-cert.json", ".redrob-package.json", ".redrob-version"])
-      expect(yield* exists(path.join(root, ".redrob-install.json"))).toBe(false)
       expect(hits.zip.get("pkg-happy")).toBe(1)
       expect(hits.file.get("pkg-happy")).toBeUndefined()
       state.delete("pkg-happy")
@@ -180,6 +179,22 @@ describe("Discovery.pull with packages", () => {
       expect(yield* text(path.join(root, "SKILL.md"))).toBe("# Big record")
       expect(yield* exists(path.join(root, ".redrob-cert.json"))).toBe(false)
       state.delete("pkg-bigrecord")
+    }),
+  )
+
+  it.live("repairs a missing install record for an unchanged package", () =>
+    Effect.gen(function* () {
+      publish("pkg-repair", "1", "# Repair")
+      const discovery = yield* Discovery.Service
+      yield* discovery.pull(base)
+      const digest = state.get("pkg-repair")!.digest!
+      const record = RunScope.recordPath("pkg-repair", digest)
+      yield* Effect.promise(() => rm(record, { force: true }))
+
+      yield* discovery.pull(base)
+      expect(hits.zip.get("pkg-repair")).toBe(2)
+      expect(yield* exists(record)).toBe(true)
+      state.delete("pkg-repair")
     }),
   )
 

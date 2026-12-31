@@ -26,12 +26,8 @@ export const MAX_ARGS = 32
 export const MAX_ARG_CHARS = 1024
 /** Runs per session that may go without asking; later runs ask (PLAN-SPEED-v3 S8). */
 export const RUN_CAP = 40
-/**
- * Runs per hand-off session the run scope admits without asking (the run's `limits.maxScriptRuns`).
- * shortcut: fixed at the API's value 60, since `RunScope.Scope` carries no limit; read it from the scope
- * once the contract adds one.
- */
-export const MAX_SCOPED_RUNS = 60
+/** Runs per hand-off session when an older scope carries no API limit. */
+const DEFAULT_SCOPED_RUNS = 60
 /** Flags whose value the script writes: such a value may not point into the skill folder. */
 const WRITE_FLAGS = new Set(["--out", "--output", "-o", "--save", "--write"])
 /** Default and maximum, in seconds, apart from bash's: a build takes 60-100 s, a cold scan with stress about 600-720 s. */
@@ -277,7 +273,7 @@ const layer = Layer.effectDiscard(
               const runScope = RunScope.get(context.sessionID)
               const scoped =
                 runScope !== undefined &&
-                count < MAX_SCOPED_RUNS &&
+                count < (runScope.maxScriptRuns ?? DEFAULT_SCOPED_RUNS) &&
                 RunScope.key(runScope.root) === RunScope.key(skillRoot) &&
                 RunScope.check(
                   context.sessionID,

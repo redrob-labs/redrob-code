@@ -143,6 +143,9 @@ describe("desk executor inputs", () => {
     expect(safeName('a<b>:"c|?*.pdf. ', taken)).toBe("abc.pdf")
     expect(safeName("ABC.pdf", taken)).toBe("ABC (2).pdf")
     expect(safeName("x".repeat(200) + ".pdf", taken).length).toBe(120)
+    const emoji = safeName("a" + "😀".repeat(160) + ".pdf", new Set())
+    expect([...emoji].length).toBe(120)
+    expect(emoji.isWellFormed()).toBe(true)
     expect(runRoot("C:\\Users\\f\\OneDrive\\문서", { SystemDrive: "D:" }, "win32")).toBe("D:\\Redrob")
     expect(runRoot("C:\\Users\\f\\Documents", { OneDrive: "C:\\Users\\f\\Docs" }, "win32")).toBe(
       "C:\\Users\\f\\Documents\\Redrob",

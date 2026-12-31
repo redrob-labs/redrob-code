@@ -53,7 +53,10 @@ function fakeChat(beats: (Beat | ChatError)[] = []) {
       if (next instanceof ChatError) throw next
       return next ?? { status: "running" as const, version: auth.version + 1, cancelRequested: false, leaseUntil: null }
     },
-    executorUpload: async (_auth: ExecutorAuth, _file: { name: string; bytes: Uint8Array; engineAttachmentId: string }) => ({
+    executorUpload: async (
+      _auth: ExecutorAuth,
+      _file: { name: string; bytes: Uint8Array; engineAttachmentId: string },
+    ) => ({
       attachmentId: "att",
       duplicate: false,
       version: 1,
@@ -138,7 +141,9 @@ describe("desk executor", () => {
     const r = await runner(server.chat, fakeDaemon(server.calls))
     await r.tick()
     expect(server.calls).toEqual(["interrupt ses_old", "finish failed"])
-    expect(server.finishes).toEqual([{ completionVersion: 1, status: "failed", error: INTERRUPTED_TEXT }])
+    expect(server.finishes).toEqual([
+      { completionVersion: 1, status: "failed", text: INTERRUPTED_TEXT, error: INTERRUPTED_TEXT },
+    ])
     expect((await journal()).runs).toEqual({})
     // Never run again: a later wake for the same run is a new claim only if the server still offers it.
     expect(server.calls.includes("claim")).toBe(false)
@@ -182,6 +187,20 @@ describe("desk executor", () => {
       "interrupt ses_run",
     ])
     expect((await journal()).runs).toEqual({})
+
+    // A cancel that moved the version is acted on in this beat, not one beat later.
+    const movedCancel = fakeChat([
+      new ChatError(409, "moved", {
+        statusCode: 409,
+        code: "moved",
+        message: "moved",
+        status: "running",
+        version: 6,
+        cancelRequested: true,
+      }),
+    ])
+    await wakeAndSettle(await runner(movedCancel.chat, fakeDaemon(movedCancel.calls)))
+    expect(movedCancel.calls).toEqual(["claim", "create", "beat working v3", "interrupt ses_run", "finish cancelled"])
 
     // 401 (the run key refused): interrupt, stop beating, no finish; the sweep closes the message.
     const unauthorized = fakeChat([running(4), new ChatError(401, "run key")])
@@ -260,8 +279,7 @@ describe("desk executor results", () => {
           calls.push("prompt")
           return { status: 200, body: {} }
         }
-        if (p === "/api/session/active")
-          return { status: 200, body: { data: looks++ === 0 ? { ses_run: {} } : {} } }
+        if (p === "/api/session/active") return { status: 200, body: { data: looks++ === 0 ? { ses_run: {} } : {} } }
         if (p.endsWith("/context"))
           return {
             status: 200,
@@ -280,7 +298,15 @@ describe("desk executor results", () => {
   }
 
   const announce = (file: string) => () => [
-    { sessionID: "ses_run", id: "eng_1", name: "brief.docx", mime: "application/octet-stream", size: 0, source: "share" as const, path: file },
+    {
+      sessionID: "ses_run",
+      id: "eng_1",
+      name: "brief.docx",
+      mime: "application/octet-stream",
+      size: 0,
+      source: "share" as const,
+      path: file,
+    },
   ]
 
   const results = async (
@@ -370,6 +396,55 @@ describe("desk executor results", () => {
       },
     ])
     await rm(out.dir, { recursive: true, force: true })
+  })
+
+  test("omitted result names are capped by code points", async () => {
+    await machine()
+    const out = await withFile(claim.limits.maxFileBytes + 1)
+    const server = fakeChat()
+    const name = "😀".repeat(205)
+    const attachments = () => [
+      {
+        sessionID: "ses_run",
+        id: "eng_1",
+        name,
+        mime: "application/octet-stream",
+        size: 0,
+        source: "share" as const,
+        path: out.file,
+      },
+    ]
+    await wakeAndSettle(await results(server.chat, server.calls, attachments))
+    expect([...(server.finishes[0]?.omitted?.[0]?.name ?? "")]).toHaveLength(200)
+    await rm(out.dir, { recursive: true, force: true })
+  })
+
+  test("a refused finish is logged once and removed from the journal", async () => {
+    await machine()
+    const warnings: string[] = []
+    const server = fakeChat()
+    server.chat.executorFinish = async () => {
+      server.calls.push("finish refused")
+      throw new ChatError(400, "invalid finish")
+    }
+    root = await mkdtemp(path.join(tmpdir(), "exec-"))
+    const r = new ExecutorRunner(
+      server.chat,
+      answering(server.calls),
+      { info: () => undefined, warn: (line) => warnings.push(line) },
+      {
+        pollMs: 1,
+        beatMs: 60_000,
+        installed: async () => installed,
+        runRoot: async () => root,
+        attachments: () => [],
+      },
+    )
+    await wakeAndSettle(r)
+    await r.tick()
+    expect(server.calls.filter((call) => call === "finish refused")).toHaveLength(1)
+    expect(warnings.some((line) => line.includes("was refused"))).toBe(true)
+    expect((await journal()).runs).toEqual({})
   })
 
   test("a finish the server did not get stays in the journal and is sent again on a tick", async () => {
