@@ -287,20 +287,24 @@ describe("Package.verifyPackage", () => {
       for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
       fs.mkdirSync(path.dirname(RunScope.recordPath("demo", digest)), { recursive: true })
       fs.writeFileSync(RunScope.recordPath("demo", digest), JSON.stringify({ schema: 1, digest, files: record }))
-      const sessionId = "ses_pkg_shell"
-      expect(RunScope.get(sessionId)).toBeUndefined()
-      const scope = RunScope.fromPackage({
-        sessionId,
-        skill: "demo",
-        version: "1",
-        digest,
-        root: fs.realpathSync.native(root),
-        entries: ["scripts/run.py"],
-        maxScriptRuns: 60,
-      })
-      expect(scope?.shell).toBe("none")
-      expect(RunScope.get(sessionId)).toBeUndefined()
-      fs.rmSync(root, { recursive: true, force: true })
+      try {
+        const sessionId = "ses_pkg_shell"
+        expect(RunScope.get(sessionId)).toBeUndefined()
+        const scope = RunScope.fromPackage({
+          sessionId,
+          skill: "demo",
+          version: "1",
+          digest,
+          root: fs.realpathSync.native(root),
+          entries: ["scripts/run.py"],
+          maxScriptRuns: 60,
+        })
+        expect(scope?.shell).toBe("none")
+        expect(RunScope.get(sessionId)).toBeUndefined()
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+        fs.rmSync(RunScope.recordPath("demo", digest), { force: true })
+      }
     })
     test("unsupported manifest schema", () => {
       const bad = makePackage("demo", "1", { "SKILL.md": "# Demo" }, { manifest: (m) => ({ ...m, schema: 2 }) })

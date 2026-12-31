@@ -836,9 +836,10 @@ export class ExecutorRunner {
       })
     } catch (error) {
       // No consent on the server's side: stop sending events; the run itself goes on.
-      if (noConsent(error)) {
+      // A refused event (400) would be refused on every pass: stop events too, with the cursor kept.
+      if (noConsent(error) || (error instanceof ChatError && error.status === 400)) {
         state.previews = false
-        this.log.warn(`executor: run ${state.auth.runId} has no preview consent; stage events stopped`)
+        this.log.warn(`executor: run ${state.auth.runId} stage events stopped (${message(error)})`)
       } else this.conflict(state, error)
     }
   }

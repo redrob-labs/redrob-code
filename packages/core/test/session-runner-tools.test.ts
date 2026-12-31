@@ -192,6 +192,7 @@ function install(shell: string | undefined): string {
   for (const name of RunScope.INSTALL_ENTRIES) record[name] = RunScope.sha256(fs.readFileSync(path.join(root, name)))
   fs.mkdirSync(path.dirname(RunScope.recordPath(SKILL, DIGEST)), { recursive: true })
   fs.writeFileSync(RunScope.recordPath(SKILL, DIGEST), JSON.stringify({ schema: 1, digest: DIGEST, files: record }))
+  created.push(root, RunScope.recordPath(SKILL, DIGEST))
   return fs.realpathSync.native(root)
 }
 
@@ -207,8 +208,11 @@ const scoped = (sessionId: string, shell: string | undefined) =>
   })
 
 const used: string[] = []
+/** Package roots and install records the fixtures wrote. */
+const created: string[] = []
 afterEach(() => {
   for (const id of used.splice(0)) MobileProfile.clearGrant(id)
+  for (const file of created.splice(0)) fs.rmSync(file, { recursive: true, force: true })
 })
 
 /** A fresh session; one prompt and one turn; the tool names the model was offered on each request. */

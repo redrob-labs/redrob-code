@@ -200,6 +200,9 @@ export const PREVIEW_LIMITS = {
   maxNote: 200,
 } as const
 
+/** The Chat API's 403 body `message` when the run's card gave no preview consent (executor-runs.service.ts). */
+export const NO_PREVIEW_CONSENT_TEXT = "This run was not allowed to show previews"
+
 /** Runner state and journal files under the run folder. */
 export const RUNNER_STATE_FILE = ".run/state.json"
 export const RUNNER_EVENTS_FILE = ".run/events.jsonl"

@@ -12,7 +12,16 @@ import type {
   FinishRequest,
   ProgressRequest,
 } from "../../src/desk/executor-contract"
-import { sendEvents, serial, type UploadFile } from "../../src/desk/run-events"
+import { NO_PREVIEW_CONSENT_TEXT } from "../../src/desk/executor-contract"
+import {
+  eventRequest,
+  journal,
+  noConsent,
+  runnerState,
+  sendEvents,
+  serial,
+  type UploadFile,
+} from "../../src/desk/run-events"
 import { machine, settingsPath } from "../../src/desk/settings"
 
 const quiet = { info: () => undefined, warn: () => undefined }
@@ -349,7 +358,7 @@ describe("runner stage events", () => {
     await machine()
     for (const refused of ["upload", "event"] as const) {
       const server = fakeChat(claim(true))
-      const consent = () => new ChatError(403, "NO_PREVIEW_CONSENT")
+      const consent = () => new ChatError(403, "events: 403", undefined, NO_PREVIEW_CONSENT_TEXT)
       const upload = server.chat.executorUpload
       const event = server.chat.executorEvent
       server.chat.executorUpload = async (auth, file) => {
@@ -430,5 +439,259 @@ describe("runner stage events", () => {
     // E7, E8, E10 and E9 of the run never overlap.
     expect(server.maxInFlight()).toBe(1)
     expect(server.calls.at(-1)).toBe("finish done")
+  })
+
+  test("another 403 does not stop stage events", async () => {
+    await machine()
+    const server = fakeChat(claim(true))
+    const event = server.chat.executorEvent
+    let refusals = 0
+    server.chat.executorEvent = async (auth, body) => {
+      if (refusals++ === 0) {
+        server.calls.push(`refused ${body.seq}`)
+        throw new ChatError(403, "events: 403", undefined, "Forbidden resource")
+      }
+      return event(auth, body)
+    }
+    await runOnce(
+      server.chat,
+      daemon({
+        looks: 6,
+        onPrompt: (folder) => writeRun(folder, ".run/events.jsonl", lines({ seq: 1, kind: "brief", text: "Brief" })),
+      }),
+      3,
+    )
+    // The refused seq is sent again on a later pass and lands; the run finishes.
+    expect(server.calls).toContain("refused 1")
+    expect(server.events.map((e) => e.seq)).toEqual([1])
+    expect(server.finishes).toMatchObject([{ status: "done" }])
+  })
+
+  test("a refused event (400) stops stage events for the run", async () => {
+    await machine()
+    const server = fakeChat(claim(true))
+    server.chat.executorEvent = async (_auth, body) => {
+      server.calls.push(`event ${body.seq}`)
+      throw new ChatError(400, "events: 400")
+    }
+    await runOnce(
+      server.chat,
+      daemon({
+        looks: 6,
+        onPrompt: (folder) =>
+          writeRun(folder, ".run/events.jsonl", lines({ seq: 1, kind: "brief", text: "A" }, { seq: 2, kind: "brief", text: "B" })),
+      }),
+      3,
+    )
+    expect(server.calls.filter((call) => call.startsWith("event"))).toEqual(["event 1"])
+    expect(server.finishes).toMatchObject([{ status: "done" }])
+  })
+})
+
+describe("stage event rules", () => {
+  const folder = async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "events-rules-"))
+    roots.push(root)
+    return root
+  }
+  const auth: ExecutorAuth = { runId: RUN, secret: "k", machineId: "m", version: 1, packageDigest: DIGEST }
+
+  test("no consent is only the API's no-consent refusal", () => {
+    expect(noConsent(new ChatError(403, "x", undefined, NO_PREVIEW_CONSENT_TEXT))).toBe(true)
+    expect(noConsent(new ChatError(403, "x", undefined, "Forbidden resource"))).toBe(false)
+    expect(noConsent(new ChatError(403, "x"))).toBe(false)
+    expect(noConsent(new ChatError(400, "x", undefined, NO_PREVIEW_CONSENT_TEXT))).toBe(false)
+    expect(noConsent(new Error(NO_PREVIEW_CONSENT_TEXT))).toBe(false)
+  })
+
+  test("journal grammar", async () => {
+    const run = await folder()
+    const cases: [string, number[]][] = [
+      [lines({ seq: 1, kind: "brief" }, { seq: 2, kind: "page" }), [1, 2]],
+      // A last line without its newline is not read yet.
+      [lines({ seq: 1, kind: "brief" }) + JSON.stringify({ seq: 2, kind: "page" }), [1]],
+      [lines({ seq: 1, kind: "brief" }) + "{not json\n" + lines({ seq: 2, kind: "page" }), [1]],
+      [lines({ seq: 1, kind: "brief" }, { seq: 3, kind: "page" }), [1]],
+      [lines({ seq: 2, kind: "brief" }), []],
+      [lines({ seq: 1, kind: "brief" }, { seq: 2, kind: "other" }), [1]],
+      [lines({ seq: "1", kind: "brief" }), []],
+      ["null\n", []],
+      [lines({ seq: 1, kind: "brief" }) + "\n\n" + lines({ seq: 2, kind: "review" }), [1, 2]],
+      ["", []],
+    ]
+    for (const [text, seqs] of cases) {
+      await writeRun(run, ".run/events.jsonl", text)
+      expect((await journal(run, 0)).map((line) => line.seq)).toEqual(seqs)
+    }
+    await writeRun(run, ".run/events.jsonl", lines({ seq: 1, kind: "brief" }, { seq: 2, kind: "page" }))
+    expect((await journal(run, 1)).map((line) => line.seq)).toEqual([2])
+    expect(await journal(await folder(), 0)).toEqual([])
+  })
+
+  test("runner state values", async () => {
+    const run = await folder()
+    const cases: [string, object][] = [
+      [JSON.stringify({ stage: "build", counts: { pages: 0, overlaps: 2, lost: 1 } }), {
+        stage: "build",
+        counts: { pages: 0, overlaps: 2, lost: 1 },
+      }],
+      [JSON.stringify({ stage: "other", counts: { pages: -1, overlaps: 1.5, lost: "2", junk: 3 } }), {}],
+      [JSON.stringify({ stage: 3, counts: [1] }), {}],
+      [JSON.stringify({ counts: { pages: Number.MAX_SAFE_INTEGER + 1, lost: 4 } }), { counts: { lost: 4 } }],
+      [JSON.stringify({ stage: "finish", counts: null }), { stage: "finish" }],
+      ["null", {}],
+      ["{not json", {}],
+    ]
+    for (const [text, want] of cases) {
+      await writeRun(run, ".run/state.json", text)
+      expect(await runnerState(run)).toEqual(want)
+    }
+    expect(await runnerState(await folder())).toEqual({})
+  })
+
+  test("event body numbers and clipping", () => {
+    const line = (fields: Record<string, unknown>) =>
+      ({ seq: 1, kind: "page", ...fields }) as Parameters<typeof eventRequest>[0]
+    for (const n of [0, -1, 1.5, "2", 32_768, Number.NaN, null])
+      expect(eventRequest(line({ pass: n, page: n, pages: n }), {})).toEqual({ seq: 1, kind: "page" })
+    for (const n of [1, 32_767])
+      expect(eventRequest(line({ pass: n, page: n, pages: n }), {})).toEqual({
+        seq: 1,
+        kind: "page",
+        pass: n,
+        page: n,
+        pages: n,
+      })
+    // Clipped by characters, not UTF-16 units.
+    const long = "가".repeat(4_001)
+    expect([...eventRequest({ seq: 1, kind: "brief", text: long }, {}).text!].length).toBe(4_000)
+    expect(eventRequest({ seq: 1, kind: "brief", text: "😀".repeat(4_000) }, {}).text).toBe("😀".repeat(4_000))
+    expect([...eventRequest(line({}), { note: "n".repeat(201) }).note!].length).toBe(200)
+    expect(eventRequest(line({}), { note: "n".repeat(200) }).note).toBe("n".repeat(200))
+    expect(eventRequest({ seq: 1, kind: "brief", text: 5 }, {})).toEqual({ seq: 1, kind: "brief" })
+    expect(eventRequest({ seq: 2, kind: "review", verdict: "ok", gate: "met", ai: 0, q: "A", notes: "N" }, {}).text).toBe(
+      "verdict: ok · gate: met · ai: 0 · q: A\nN",
+    )
+  })
+
+  /** sendEvents over a fake E10 that answers each seq as `answer` says; the saved cursors. */
+  const send = async (count: number, answer: (seq: number) => "ok" | number) => {
+    const run = await folder()
+    await writeRun(
+      run,
+      ".run/events.jsonl",
+      lines(...Array.from({ length: count }, (_, i) => ({ seq: i + 1, kind: "brief", text: `t${i + 1}` }))),
+    )
+    const called: number[] = []
+    const saved: number[] = []
+    const result = sendEvents({
+      folder: run,
+      sent: 0,
+      call: (job) => job(auth),
+      upload: async () => ({ attachmentId: "a", duplicate: false, version: 1 }),
+      event: async (_a, body) => {
+        called.push(body.seq)
+        const out = answer(body.seq)
+        if (out !== "ok") throw new ChatError(out, `events: ${out}`)
+        return { duplicate: false, version: 1 }
+      },
+      save: async (n) => void saved.push(n),
+      stopped: () => false,
+      warn: () => undefined,
+    })
+    return { result, called, saved }
+  }
+
+  test("a 400 keeps the cursor", async () => {
+    const { result, called, saved } = await send(3, (seq) => (seq === 2 ? 400 : "ok"))
+    await expect(result).rejects.toMatchObject({ status: 400 })
+    expect(called).toEqual([1, 2])
+    expect(saved).toEqual([1])
+  })
+
+  test("a 409 without a run-state code skips the seq the server holds; a 422 stops the pass", async () => {
+    const skipped = await send(3, (seq) => (seq === 2 ? 409 : "ok"))
+    expect(await skipped.result).toBe(3)
+    expect(skipped.saved).toEqual([1, 2, 3])
+    const gap = await send(3, (seq) => (seq === 2 ? 422 : "ok"))
+    expect(await gap.result).toBe(1)
+    expect(gap.called).toEqual([1, 2])
+    expect(gap.saved).toEqual([1])
+  })
+
+  test("at most 200 events per run", async () => {
+    const { result, called, saved } = await send(201, () => "ok")
+    expect(await result).toBe(200)
+    expect(called.at(-1)).toBe(200)
+    expect(saved.at(-1)).toBe(200)
+  })
+
+  test("E10 answers are checked", async () => {
+    const answers: unknown[] = []
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        const next = answers.shift()
+        return typeof next === "string" ? new Response(next, { status: 200 }) : Response.json(next)
+      },
+    })
+    try {
+      const app = new AppToken()
+      app.set("token", Date.now() + 3_600_000)
+      const store = { get: async () => undefined, set: async () => undefined, delete: async () => undefined }
+      const api = new ChatApi(`http://127.0.0.1:${server.port}`, new AccessTokens("http://127.0.0.1:1", store, app))
+      const body: EventRequest = { seq: 1, kind: "brief" }
+      for (const bad of [
+        {},
+        null,
+        { duplicate: false },
+        { duplicate: "no", version: 2 },
+        { duplicate: false, version: 1.5 },
+        { duplicate: false, version: -1 },
+        { duplicate: false, version: "2" },
+        { duplicate: false, version: Number.MAX_SAFE_INTEGER + 1 },
+        "not json",
+      ]) {
+        answers.push(bad)
+        await expect(api.executorEvent(auth, body)).rejects.toMatchObject({ status: 502 })
+      }
+      for (const good of [
+        { duplicate: false, version: 0 },
+        { duplicate: true, version: 2_147_483_647 },
+      ]) {
+        answers.push({ ...good, extra: 1 })
+        expect(await api.executorEvent(auth, body)).toEqual(good)
+      }
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("a 403 keeps its body message", async () => {
+    const replies = [
+      Response.json({ statusCode: 403, message: NO_PREVIEW_CONSENT_TEXT, error: "Forbidden" }, { status: 403 }),
+      Response.json({ message: "Forbidden resource" }, { status: 403 }),
+      Response.json({ message: ["a"] }, { status: 403 }),
+      new Response("no", { status: 403 }),
+    ]
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => replies.shift()! })
+    try {
+      const app = new AppToken()
+      app.set("token", Date.now() + 3_600_000)
+      const store = { get: async () => undefined, set: async () => undefined, delete: async () => undefined }
+      const api = new ChatApi(`http://127.0.0.1:${server.port}`, new AccessTokens("http://127.0.0.1:1", store, app))
+      const errors: unknown[] = []
+      for (let i = 0; i < 4; i++) errors.push(await api.executorEvent(auth, { seq: 1, kind: "brief" }).catch((e) => e))
+      expect(errors.map((error) => [(error as ChatError).status, (error as ChatError).refusal])).toEqual([
+        [403, NO_PREVIEW_CONSENT_TEXT],
+        [403, "Forbidden resource"],
+        [403, undefined],
+        [403, undefined],
+      ])
+      expect(errors.map(noConsent)).toEqual([true, false, false, false])
+    } finally {
+      server.stop(true)
+    }
   })
 })

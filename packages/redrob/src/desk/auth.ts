@@ -315,6 +315,8 @@ export class ChatError extends Error {
     message: string,
     /** The parsed 409 body of an executor route (`BeatConflictJson`), when it was one. */
     readonly conflict?: BeatConflict,
+    /** The `message` of a 403 body, when it was a string. */
+    readonly refusal?: string,
   ) {
     super(message)
   }
@@ -392,8 +394,14 @@ export class ChatApi {
       response = await send()
     }
     if (!response.ok) {
-      const conflict = response.status === 409 ? conflictOf(await response.json().catch(() => undefined)) : undefined
-      throw new ChatError(response.status, `${path}: ${response.status}`, conflict)
+      const body = [403, 409].includes(response.status) ? await response.json().catch(() => undefined) : undefined
+      const refusal = (body as { message?: unknown } | undefined)?.message
+      throw new ChatError(
+        response.status,
+        `${path}: ${response.status}`,
+        response.status === 409 ? conflictOf(body) : undefined,
+        response.status === 403 && typeof refusal === "string" ? refusal : undefined,
+      )
     }
     return response
   }
@@ -456,7 +464,15 @@ export class ChatApi {
     const response = await this.call(runPath(auth.runId, "events"), { ...proof(auth), ...body }, "POST", {
       secret: auth.secret,
     })
-    return (await response.json()) as EventResult
+    const value = (await response.json().catch(() => undefined)) as Partial<EventResult> | null | undefined
+    if (
+      typeof value?.duplicate !== "boolean" ||
+      typeof value.version !== "number" ||
+      !Number.isSafeInteger(value.version) ||
+      value.version < 0
+    )
+      throw new ChatError(502, "event: malformed answer")
+    return { duplicate: value.duplicate, version: value.version }
   }
 
   /** E9: how the run ended; idempotent on `completionVersion`. */

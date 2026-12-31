@@ -9,6 +9,7 @@ import { lstat, open, realpath } from "node:fs/promises"
 import path from "node:path"
 import { ChatError } from "./auth"
 import {
+  NO_PREVIEW_CONSENT_TEXT,
   PREVIEW_LIMITS,
   RUNNER_EVENTS_FILE,
   RUNNER_STATE_FILE,
@@ -24,7 +25,8 @@ import {
 export type UploadFile = Parameters<ExecutorChatApi["executorUpload"]>[1]
 
 /** The API's answer when the run's card gave no preview consent: no more stage events for the run. */
-export const noConsent = (error: unknown) => error instanceof ChatError && error.status === 403
+export const noConsent = (error: unknown) =>
+  error instanceof ChatError && error.status === 403 && error.refusal === NO_PREVIEW_CONSENT_TEXT
 
 /** Runs `job` after every job queued before it, settled or not. */
 export type Queue = <T>(job: () => Promise<T>) => Promise<T>
@@ -224,14 +226,14 @@ const refusedUpload = (error: unknown) =>
   error instanceof ChatError &&
   error.status >= 400 &&
   error.status < 500 &&
-  ![401, 404, 429].includes(error.status) &&
-  !noConsent(error) &&
+  ![401, 403, 404, 429].includes(error.status) &&
   !(error.status === 409 && error.conflict)
 
 /**
  * Sends the journal lines after `sent`, one at a time, each saved once E10 took it. A lost answer, a moved
  * version or a refused key throws (the caller applies it; the next pass sends the line again, which E8 and
- * E10 answer as duplicates); so does a 403 (no preview consent), which the caller treats as the end of events.
+ * E10 answer as duplicates); so do a 403 and a refused event (400), which the caller treats as the end of
+ * events when it is the no-consent refusal or the 400.
  * Called only for a run whose card gave preview consent. Returns the last seq sent.
  */
 export async function sendEvents(input: {
@@ -268,10 +270,14 @@ export async function sendEvents(input: {
         input.warn(`executor: stage event ${line.seq} is out of order`)
         break
       }
-      // A 409 with no run-state code is another body for this seq, and a 400 a body the API refuses: skip it.
-      if (!(error instanceof ChatError && ((error.status === 409 && !error.conflict) || error.status === 400)))
+      // A 400 stored nothing, so every later seq would be a gap: keep the cursor and let the caller stop events.
+      if (error instanceof ChatError && error.status === 400) {
+        input.warn(`executor: stage event ${line.seq} was refused (400)`)
         throw error
-      input.warn(`executor: stage event ${line.seq} was refused (${error.status})`)
+      }
+      // A 409 with no run-state code is another body for this seq, which the server already holds: skip it.
+      if (!(error instanceof ChatError && error.status === 409 && !error.conflict)) throw error
+      input.warn(`executor: stage event ${line.seq} was refused (409)`)
     }
     sent = line.seq
     await input.save(sent)
