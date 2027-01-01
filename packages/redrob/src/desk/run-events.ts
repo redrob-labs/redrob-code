@@ -129,6 +129,8 @@ export async function runFile(
   return { file: at, id }
 }
 
+const READ_REFUSALS = new Set(["not a regular file", "the file changed", "a hard link"])
+
 /** Why a run file was not accepted, with a stable kind for the API note code. */
 type FileRefusal = { readonly refused: string; readonly kind: "refused" | "too_large" }
 
@@ -146,7 +148,7 @@ export async function readRunFile(
   if ("refused" in found) return { ...found, kind: "refused" }
   const bytes = await readCapped(found.file, max, found.id, overflow).catch(
     (error: unknown): FileRefusal => ({
-      refused: error instanceof Error ? error.message : "missing",
+      refused: error instanceof Error && READ_REFUSALS.has(error.message) ? error.message : "unreadable",
       kind: "refused",
     }),
   )
