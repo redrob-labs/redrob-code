@@ -44,6 +44,7 @@ import {
   INTERRUPTED_TEXT,
   INTERRUPT_WAIT_MS,
   MAX_RESULT_FILES,
+  PACKAGE_UNAVAILABLE,
   REPLY_MISSING_TEXT,
   RUN_CAPABILITY,
   SESSION_METADATA_KEY,
@@ -560,19 +561,18 @@ export class ExecutorRunner {
       )
       installed = await this.installed(wake.skill)
     }
-    if (installed?.digest !== wake.digest) {
-      // The nonce window is short; U2r re-issues once the package is here.
-      this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here; wake dropped`)
-      return false
-    }
+    // Still not here after the refresh (a deploy replaced the package, or the install failed): the run is
+    // claimed and failed as `package_unavailable`, so Chat shows it instead of a silent no-show (PROGRAM-v5 C3).
+    const unavailable = installed?.digest !== wake.digest
+    if (unavailable) this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here`)
     const self = await machine()
     let claim: ClaimResult
     try {
-      await setEntry(id, { at: Date.now(), version: 0, digest: installed.digest })
+      await setEntry(id, { at: Date.now(), version: 0, digest: wake.digest })
       claim = await this.chat.executorClaim(id, {
         nonce: wake.nonce,
         machineId: self.id,
-        packageDigest: installed.digest,
+        packageDigest: wake.digest,
         engineVersion: InstallationVersion.slice(0, 40),
         caps: [RUN_CAPABILITY],
       })
@@ -595,6 +595,13 @@ export class ExecutorRunner {
       machineId: self.id,
       version: claim.version,
       packageDigest: claim.packageDigest,
+    }
+    if (unavailable) {
+      await this.report(auth, { completionVersion: 1, status: "failed", error: PACKAGE_UNAVAILABLE }).catch((error) =>
+        this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`),
+      )
+      this.log.info(`executor: run ${id} failed (${PACKAGE_UNAVAILABLE})`)
+      return false
     }
     this.log.info(`executor: running ${id}`)
     const going = this.run(claim, auth, self)
