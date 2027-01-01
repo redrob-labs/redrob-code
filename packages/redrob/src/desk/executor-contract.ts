@@ -4,8 +4,12 @@
  * uploads results and finishes it. Frozen contract shared by the builders: types and constants only.
  */
 
-/** Capability this engine advertises in `desk.machine` `caps` once it can claim runs. */
-export const RUN_CAPABILITY = "run-claim/1"
+/**
+ * Capability this engine advertises in `desk.machine` `caps` and sends with each claim. `/2` (PROGRAM-v5):
+ * the write-then-run barrier, the end on the runner's `finish`/`capped` with `share.json` uploads and reply.md,
+ * and `package_unavailable`. Chat routes PC runs only to a `/2` engine; `/1` is an old engine.
+ */
+export const RUN_CAPABILITY = "run-claim/2"
 /** Relay namespace of the wake frame. */
 export const DESK_RUN_NAMESPACE = "desk.run"
 /** The only sender a wake frame is accepted from. */
@@ -196,6 +200,22 @@ export const PREVIEW_LIMITS = {
 /** Runner state and journal files under the run folder. */
 export const RUNNER_STATE_FILE = ".run/state.json"
 export const RUNNER_EVENTS_FILE = ".run/events.jsonl"
+/**
+ * Written by the runner at `finish` and at the build-cap `capped` stage (PROGRAM-v5 D7): the run's files to
+ * upload, as paths inside the run folder (`["out.docx", "report.md"]` or `{ "files": [...] }`).
+ */
+export const RUNNER_SHARE_FILE = ".run/share.json"
+/**
+ * The runner's answer text, posted as the run text instead of the model's last message once the runner's
+ * stage is `finish` or `capped` and the session is idle (PROGRAM-v5 C2).
+ */
+export const RUNNER_REPLY_FILE = "reply.md"
+
+/** Finish reason when the offered package is not installed after one index refresh (PROGRAM-v5 C3). */
+export const PACKAGE_UNAVAILABLE = "package_unavailable"
+export const PACKAGE_UNAVAILABLE_TEXT = "This skill changed before it could run. Run it again from Chat."
+export const REPLY_MISSING_TEXT = "The runner finished without writing reply.md."
+export const BUILD_CAPPED_TEXT = "The build cap was reached; the document did not pass its checks."
 /** Interval at which the engine tails the runner journal (a local file read; Chat calls only for new lines). */
 export const EVENT_TAIL_MS = 1_000
 
