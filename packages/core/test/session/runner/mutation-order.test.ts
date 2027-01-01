@@ -27,9 +27,9 @@ describe("MutationOrder barrier", () => {
               Effect.tap(() => Effect.sync(() => seen.push("write"))),
             ),
           ).pipe(Effect.forkScoped)
-          const editing = yield* edit(Deferred.await(gate).pipe(Effect.tap(() => Effect.sync(() => seen.push("edit"))))).pipe(
-            Effect.forkScoped,
-          )
+          const editing = yield* edit(
+            Deferred.await(gate).pipe(Effect.tap(() => Effect.sync(() => seen.push("edit")))),
+          ).pipe(Effect.forkScoped)
           const running = yield* run(
             Effect.promise(() => readFile(file, "utf8")).pipe(Effect.tap(() => Effect.sync(() => seen.push("run")))),
           ).pipe(Effect.forkScoped)
