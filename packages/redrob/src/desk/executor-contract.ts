@@ -35,24 +35,8 @@ export const IMPORT_LIMITS = {
 
 /** File extensions the import accepts. */
 export const IMPORT_EXTENSIONS: readonly string[] = [
-  "pdf",
-  "docx",
-  "doc",
-  "xlsx",
-  "xls",
-  "pptx",
-  "ppt",
-  "hwp",
-  "hwpx",
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "txt",
-  "md",
-  "csv",
-  "json",
+  "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "hwp", "hwpx",
+  "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "csv", "json",
 ]
 
 /** At most this many result files are uploaded; the rest go into `omitted`. */
@@ -100,12 +84,7 @@ export type ClaimResult = {
   readonly id: string
   readonly version: number
   readonly status: RunStatus
-  readonly skill: {
-    readonly name: string
-    readonly version: string
-    readonly entry: string | null
-    readonly fingerprint: string
-  }
+  readonly skill: { readonly name: string; readonly version: string; readonly entry: string | null; readonly fingerprint: string }
   readonly executorSecret?: string
   readonly requestText: string
   readonly attachments: readonly RunInput[]

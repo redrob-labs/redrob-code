@@ -23,7 +23,7 @@ import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
 import {
   readCapped,
-  runFile,
+  readRunFile,
   runnerEnd,
   runnerState,
   same,
@@ -425,8 +425,8 @@ type Result = Omit<FinishRequest, "completionVersion">
 /** How the session ended; `runner` when the runner's state ended it, so its files come from share.json. */
 type Followed = { status: "done" | "failed"; text?: string; error?: string; runner?: true }
 
-/** A file to upload at the end: announced by the model or listed by the runner (`refused` names why not). */
-type ResultFile = { readonly name: string; readonly path?: string; readonly id: string; readonly refused?: string }
+/** A file to upload at the end: announced by the model, or listed by the runner (`path` relative to `folder`). */
+type ResultFile = { readonly name: string; readonly path: string; readonly id: string; readonly folder?: string }
 
 /**
  * PURE. The run's outcome from the runner's end: `finish` is done with reply.md as the text (failed without
@@ -722,22 +722,17 @@ export class ExecutorRunner {
   }
 
   /**
-   * The files `.run/share.json` lists, each checked to be a regular file inside the run folder (no link or
-   * junction, `runFile`); a refused entry is uploaded as nothing and listed as omitted (PROGRAM-v5 C2).
+   * The files `.run/share.json` lists. Each is read at upload by `readRunFile`: a regular file inside the run
+   * folder (no link or junction), through the handle of the file it checked; a refused entry is uploaded as
+   * nothing and listed as omitted (PROGRAM-v5 C2).
    */
   private async shared(folder: string): Promise<ResultFile[]> {
-    const out: ResultFile[] = []
-    for (const [index, relative] of (await shareList(folder)).entries()) {
-      const file = await runFile(folder, relative)
-      const name = path.basename(relative.replaceAll("\\", "/"))
-      out.push({
-        name,
-        path: typeof file === "string" ? file : undefined,
-        id: `share:${index + 1}`,
-        ...(typeof file === "string" ? {} : { refused: file.refused }),
-      })
-    }
-    return out
+    return (await shareList(folder)).map((relative, index) => ({
+      name: path.basename(relative.replaceAll("\\", "/")),
+      path: relative,
+      id: `share:${index + 1}`,
+      folder,
+    }))
   }
 
   /** The card's grant as the session's run scope, only when the installed package is the approved one. */
@@ -944,14 +939,12 @@ export class ExecutorRunner {
         omit(attachment.name, `over the ${MAX_RESULT_FILES}-file limit`)
         continue
       }
-      if (attachment.path === undefined) {
-        omit(attachment.name, attachment.refused ?? "not in the run folder")
-        continue
-      }
       try {
-        const bytes = await readCapped(attachment.path, maxFileBytes)
-        if (!bytes) {
-          omit(attachment.name, "too large for this run")
+        const bytes = attachment.folder
+          ? await readRunFile(attachment.folder, attachment.path, maxFileBytes)
+          : await readCapped(attachment.path, maxFileBytes)
+        if (!(bytes instanceof Uint8Array)) {
+          omit(attachment.name, bytes?.kind === "refused" ? bytes.refused : "too large for this run")
           continue
         }
         let uploaded: UploadResult

@@ -59,15 +59,24 @@ export function sniff(head: Uint8Array): string | undefined {
   return undefined
 }
 
-/** A regular file's bytes through one handle; undefined when it exceeds `max`. */
-export async function readCapped(file: string, max: number): Promise<Uint8Array | undefined> {
+/** Which file a path named when it was checked: volume and file id. */
+type FileId = { readonly dev: bigint; readonly ino: bigint }
+
+/**
+ * A regular file's bytes through one handle; undefined when it exceeds `max`. With `expected`, the opened
+ * file must be that checked file, or the read throws.
+ */
+export async function readCapped(file: string, max: number, expected?: FileId): Promise<Uint8Array | undefined> {
   const handle = await open(file, "r")
   try {
-    const info = await handle.stat()
+    const info = await handle.stat({ bigint: true })
     if (!info.isFile()) throw new Error("not a regular file")
-    if (info.size > max) return undefined
-    const bytes = new Uint8Array(info.size)
-    const { bytesRead } = await handle.read(bytes, 0, info.size, 0)
+    // A link or junction swapped in after the check opens another file (review v5 F-101).
+    if (expected && (info.dev !== expected.dev || info.ino !== expected.ino)) throw new Error("the file changed")
+    if (info.size > BigInt(max)) return undefined
+    const size = Number(info.size)
+    const bytes = new Uint8Array(size)
+    const { bytesRead } = await handle.read(bytes, 0, size, 0)
     return bytes.subarray(0, bytesRead)
   } finally {
     await handle.close()
@@ -80,11 +89,14 @@ const inside = (root: string, file: string) => {
 }
 
 /**
- * The absolute path of a runner-named file in the run folder, or the reason it is refused: relative, `/` or `\`
- * (not both), no drive, `~`, `file:`, `%`, `.` or `..` segment; every component a real folder or file, never a
- * link or junction; the real path inside the real run folder.
+ * The absolute path of a runner-named file in the run folder and the id of the file it named, or the reason it
+ * is refused: relative, `/` or `\` (not both), no drive, `~`, `file:`, `%`, `.` or `..` segment; every component
+ * a real folder or file, never a link or junction; the real path inside the real run folder.
  */
-export async function runFile(folder: string, relative: unknown): Promise<string | { refused: string }> {
+export async function runFile(
+  folder: string,
+  relative: unknown,
+): Promise<{ file: string; id: FileId } | { refused: string }> {
   const refused = (reason: string) => ({ refused: reason })
   if (typeof relative !== "string" || relative.length === 0 || relative.length > 260) return refused("not a path")
   if (/[\u0000-\u001f%:~]/.test(relative) || path.isAbsolute(relative) || /^[\\/]/.test(relative))
@@ -95,33 +107,40 @@ export async function runFile(folder: string, relative: unknown): Promise<string
   const root = await lstat(folder).catch(() => undefined)
   if (!root?.isDirectory() || root.isSymbolicLink()) return refused("the run folder changed")
   let at = folder
+  let id: FileId = { dev: 0n, ino: 0n }
   for (const [index, part] of parts.entries()) {
     at = path.join(at, part)
     // A junction reads as a symbolic link through lstat on Windows.
-    const info = await lstat(at).catch(() => undefined)
+    const info = await lstat(at, { bigint: true }).catch(() => undefined)
     if (!info) return refused("missing")
     if (info.isSymbolicLink()) return refused("a link")
     if (index < parts.length - 1 ? !info.isDirectory() : !info.isFile()) return refused("not a regular file")
+    id = { dev: info.dev, ino: info.ino }
   }
   const [realRoot, real] = await Promise.all([realpath(folder), realpath(at)]).catch(() => [])
   if (!realRoot || !real || !inside(realRoot, real) || !same(path.relative(realRoot, real), parts.join(path.sep)))
     return refused("outside the run folder")
-  return at
+  return { file: at, id }
 }
 
 /** Why a run file was not accepted, with a stable kind for the API note code. */
 type FileRefusal = { readonly refused: string; readonly kind: "refused" | "too_large" }
 
-/** A run file's bytes through one handle, at most `max`, with the path rule checked before and after the read. */
+/**
+ * A run file's bytes through one handle, at most `max`: the path rule checked before and after the read, and the
+ * opened file the one the rule checked.
+ */
 export async function readRunFile(folder: string, relative: unknown, max: number): Promise<Uint8Array | FileRefusal> {
-  const file = await runFile(folder, relative)
-  if (typeof file !== "string") return { ...file, kind: "refused" }
-  const bytes = await readCapped(file, max).catch(() => null)
+  const found = await runFile(folder, relative)
+  if ("refused" in found) return { ...found, kind: "refused" }
+  const bytes = await readCapped(found.file, max, found.id).catch(() => null)
   if (bytes === undefined) return { refused: "too large", kind: "too_large" }
   if (bytes === null) return { refused: "missing", kind: "refused" }
   // A component swapped for a link while the file was open.
   const again = await runFile(folder, relative)
-  return typeof again === "string" && same(again, file) ? bytes : { refused: "the run folder changed", kind: "refused" }
+  return "file" in again && same(again.file, found.file)
+    ? bytes
+    : { refused: "the run folder changed", kind: "refused" }
 }
 
 /** The runner's stage and counts for a beat; empty when there is no readable state yet. */

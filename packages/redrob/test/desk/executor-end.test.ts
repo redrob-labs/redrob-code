@@ -20,7 +20,7 @@ import {
   type FinishRequest,
   type UploadFile,
 } from "../../src/desk/executor-contract"
-import { runnerEnd, runnerState, shareList } from "../../src/desk/run-events"
+import { readCapped, runFile, runnerEnd, runnerState, shareList } from "../../src/desk/run-events"
 import { machine, settingsPath } from "../../src/desk/settings"
 
 const quiet = { info: () => undefined, warn: () => undefined }
@@ -223,12 +223,14 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
     await writeFile(path.join(outside, "secret.txt"), "no")
     const daemon = fakeDaemon(server.calls, async (folder) => {
       await writeFile(path.join(folder, "out.docx"), "PK-bytes")
-      await symlink(path.join(outside, "secret.txt"), path.join(folder, "linked.txt")).catch(() => undefined)
+      await symlink(path.join(outside, "secret.txt"), path.join(folder, "linked.txt"))
+      await symlink(outside, path.join(folder, "joined"), "junction")
       await runnerFiles(folder, "finish", "done", [
         path.join(folder, "out.docx"),
         "../" + path.basename(outside) + "/secret.txt",
         path.join(outside, "secret.txt"),
         "linked.txt",
+        "joined/secret.txt",
         "missing.md",
       ])
     })
@@ -238,7 +240,61 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
     expect(server.uploads.map((u) => u.name)).toEqual(["out.docx"])
     const finish = server.finishes[0]!
     expect(finish.files).toEqual(["att-share:1"])
-    expect(finish.omitted?.map((o) => o.name).sort()).toEqual(["linked.txt", "missing.md", "secret.txt", "secret.txt"])
+    expect(finish.omitted?.map((o) => o.name).sort()).toEqual([
+      "linked.txt",
+      "missing.md",
+      "secret.txt",
+      "secret.txt",
+      "secret.txt",
+    ])
+    expect(finish.omitted?.find((o) => o.name === "linked.txt")?.reason).toBe("a link")
+    expect(finish.omitted?.filter((o) => o.reason === "a link")).toHaveLength(2)
+  })
+
+  test("a share.json file swapped for a link after the list was read is omitted, not uploaded", async () => {
+    await machine()
+    const outside = await mkdtemp(path.join(tmpdir(), "outside-"))
+    await writeFile(path.join(outside, "secret.txt"), "outside-secret")
+    const server = fakeChat()
+    let folder = ""
+    const upload = server.chat.executorUpload
+    server.chat.executorUpload = async (auth, file) => {
+      // The first upload is in flight: b.txt, already listed, becomes a link to a file outside the run folder.
+      if (file.name === "a.txt") {
+        await rm(path.join(folder, "b.txt"))
+        await symlink(path.join(outside, "secret.txt"), path.join(folder, "b.txt"))
+      }
+      return upload(auth, file)
+    }
+    const daemon = fakeDaemon(server.calls, async (at) => {
+      folder = at
+      await writeFile(path.join(at, "a.txt"), "a")
+      await writeFile(path.join(at, "b.txt"), "b")
+      await runnerFiles(at, "finish", "done", ["a.txt", "b.txt"])
+    })
+    const { r } = await runner(server.chat, daemon)
+    await wakeAndSettle(r)
+    await rm(outside, { recursive: true, force: true })
+    expect(server.uploads.map((u) => u.name)).toEqual(["a.txt"])
+    expect(server.finishes[0]!.omitted).toEqual([{ name: "b.txt", reason: "a link" }])
+  })
+
+  test("a run file read refuses a file other than the one the path rule checked", async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), "swap-"))
+    const outside = await mkdtemp(path.join(tmpdir(), "outside-"))
+    try {
+      await writeFile(path.join(folder, "a.txt"), "inside")
+      await writeFile(path.join(outside, "secret.txt"), "outside-secret")
+      const found = await runFile(folder, "a.txt")
+      if ("refused" in found) throw new Error(found.refused)
+      await rm(found.file)
+      await symlink(path.join(outside, "secret.txt"), found.file)
+      const read = await readCapped(found.file, 1000, found.id).catch((error: Error) => error.message)
+      expect(read).toBe("the file changed")
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
   })
 
   test("a session that ends without a runner end keeps the model's text and announced files", async () => {
