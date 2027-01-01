@@ -13,8 +13,13 @@ import { Deferred, Effect } from "effect"
  * runs after the previous `edit` or `write` on the same file has settled, so it reads what that
  * sibling left. The conditional commit in FileMutation still fails on any other change. Calls on
  * other files, and every other tool, stay parallel.
+ *
+ * A `run_skill_script` call is a barrier (PROGRAM-v5 C1): it runs after every `edit` or `write` that
+ * streamed in before it has settled, whatever the file, so a model can write a file and run the
+ * script that reads it in one turn. Generic: no skill or file knowledge.
  */
 const TOOLS: ReadonlySet<string> = new Set(["edit", "write"])
+const BARRIER = "run_skill_script"
 
 /** Runs an effect in its reserved place. */
 type Slot = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
@@ -51,6 +56,14 @@ export const make = (directory: string) => {
   /** Reserve a place for a tool call now, in arrival order; run it later with the returned slot. */
   const reserve = (call: { readonly name: string; readonly input: unknown }) =>
     Effect.gen(function* () {
+      if (call.name === BARRIER) {
+        // Every mutation reserved so far, settled or not; later ones stay parallel to the script.
+        const pending = [...tails.values()].map((tail) => Deferred.await(tail))
+        if (pending.length === 0) return unordered
+        const waitAll = Effect.all(pending, { discard: true })
+        const slot: Slot = (effect) => waitAll.pipe(Effect.andThen(effect))
+        return slot
+      }
       const target = targetPath(call.name, call.input)
       if (target === undefined) return unordered
       const id = yield* key(directory, target)
