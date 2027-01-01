@@ -11,6 +11,8 @@ import { ChatError } from "./auth"
 import {
   PREVIEW_LIMITS,
   RUNNER_EVENTS_FILE,
+  RUNNER_REPLY_FILE,
+  RUNNER_SHARE_FILE,
   RUNNER_STATE_FILE,
   type EventKind,
   type EventRequest,
@@ -33,8 +35,8 @@ export function serial(): Queue {
   }
 }
 
-/** Stages the runner writes (`runstate.py` STAGES). */
-const STAGES = ["start", "content", "build", "review", "fix", "finish"]
+/** Stages the runner writes (`runstate.py` STAGES); `capped` is the build-cap end (PROGRAM-v5 v3 item 6). */
+const STAGES = ["start", "content", "build", "review", "fix", "finish", "capped"]
 const COUNTS = ["pages", "overlaps", "lost"]
 const STATE_MAX = 64 * 1024
 const JOURNAL_MAX = 4 * 1024 * 1024
@@ -142,6 +144,41 @@ export async function runnerState(folder: string): Promise<{ stage?: string; cou
     return { ...(stage ? { stage } : {}), ...(Object.keys(counts).length ? { counts } : {}) }
   } catch {
     return {}
+  }
+}
+
+/** How the runner ended, once its state says so: the stage and reply.md (absent when not written). */
+export type RunnerEnd = { readonly stage: "finish" | "capped"; readonly text?: string }
+
+/**
+ * The runner's end, or undefined while its stage is not `finish` or `capped`. reply.md is read with the
+ * run-file rule (inside the run folder, no link) and capped at `replyMax` bytes.
+ */
+export async function runnerEnd(folder: string, replyMax: number): Promise<RunnerEnd | undefined> {
+  const { stage } = await runnerState(folder)
+  if (stage !== "finish" && stage !== "capped") return undefined
+  const bytes = await readRunFile(folder, RUNNER_REPLY_FILE, replyMax).catch(() => undefined)
+  const text = bytes instanceof Uint8Array ? new TextDecoder().decode(bytes).trim() : ""
+  return { stage, ...(text ? { text } : {}) }
+}
+
+/**
+ * The files `.run/share.json` lists, as the runner wrote them: a JSON array of paths or `{ "files": [...] }`.
+ * An absolute path inside the run folder becomes relative to it; every entry is checked by `runFile` at
+ * upload. Empty when the file is missing or malformed.
+ */
+export async function shareList(folder: string): Promise<string[]> {
+  const bytes = await readRunFile(folder, RUNNER_SHARE_FILE, STATE_MAX).catch(() => undefined)
+  if (!(bytes instanceof Uint8Array)) return []
+  try {
+    const value = JSON.parse(new TextDecoder().decode(bytes)) as unknown
+    const list = Array.isArray(value) ? value : (value as { files?: unknown } | null)?.files
+    if (!Array.isArray(list)) return []
+    return list
+      .filter((item): item is string => typeof item === "string" && item.length > 0)
+      .map((item) => (path.isAbsolute(item) && inside(folder, item) ? path.relative(folder, item) : item))
+  } catch {
+    return []
   }
 }
 

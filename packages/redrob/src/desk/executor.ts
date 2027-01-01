@@ -2,7 +2,9 @@
  * Executor runs on this PC (SPEC-P1-P5 v4, section 6.3). The Chat API owns the run; the relay wakes
  * one connection with `desk.run` (a single-use nonce), and this machine claims the run (E5), makes a
  * run folder, imports the request's files (E6), runs the skill in a new session under the card's
- * one grant, beats every 30 s (E7), uploads the session's announced files (E8) and finishes (E9).
+ * one grant, beats every 30 s (E7), uploads the result files (E8) and finishes (E9). When the skill's
+ * runner ends the run (`.run/state.json` at `finish` or `capped`) the files come from `.run/share.json`
+ * and reply.md is the run text; otherwise the session's announced files and the model's last message.
  *
  * Built like `HiveRunner` (hive.ts), with its own journal `~/.redrob/desk/executor.json`: the entry
  * is written before the claim and the run secret before any other call. What is left there when the
@@ -19,9 +21,22 @@ import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
-import { readCapped, runnerState, same, sendEvents, serial, sniff, type Queue } from "./run-events"
+import {
+  readCapped,
+  runFile,
+  runnerEnd,
+  runnerState,
+  same,
+  sendEvents,
+  serial,
+  shareList,
+  sniff,
+  type Queue,
+  type RunnerEnd,
+} from "./run-events"
 import {
   BEAT_INTERVAL_MS,
+  BUILD_CAPPED_TEXT,
   EVENT_TAIL_MS,
   EXECUTOR_JOURNAL,
   IMPORT_EXTENSIONS,
@@ -29,6 +44,7 @@ import {
   INTERRUPTED_TEXT,
   INTERRUPT_WAIT_MS,
   MAX_RESULT_FILES,
+  REPLY_MISSING_TEXT,
   RUN_CAPABILITY,
   SESSION_METADATA_KEY,
   STOPPED_ANSWERING_TEXT,
@@ -405,6 +421,29 @@ type Running = {
 
 type Result = Omit<FinishRequest, "completionVersion">
 
+/** How the session ended; `runner` when the runner's state ended it, so its files come from share.json. */
+type Followed = { status: "done" | "failed"; text?: string; error?: string; runner?: true }
+
+/** A file to upload at the end: announced by the model or listed by the runner (`refused` names why not). */
+type ResultFile = { readonly name: string; readonly path?: string; readonly id: string; readonly refused?: string }
+
+/**
+ * PURE. The run's outcome from the runner's end: `finish` is done with reply.md as the text (failed without
+ * one); `capped` is failed with its report as the text and the error (PROGRAM-v5 v3 item 6, v4 item 2).
+ */
+export function ended(end: RunnerEnd): Followed {
+  if (end.stage === "finish")
+    return end.text
+      ? { status: "done", text: end.text, runner: true }
+      : { status: "failed", error: REPLY_MISSING_TEXT, runner: true }
+  return {
+    status: "failed",
+    error: end.text ?? BUILD_CAPPED_TEXT,
+    ...(end.text ? { text: end.text } : {}),
+    runner: true,
+  }
+}
+
 const finalStatus = (status: string) => ["completed", "failed", "cancelled", "expired"].includes(status)
 
 export class ExecutorRunner {
@@ -550,7 +589,6 @@ export class ExecutorRunner {
       this.log.warn(`executor: claim of ${id} failed: ${message(error)}`)
       return false
     }
-    this.log.info(`executor: running ${id}`)
     const auth: ExecutorAuth = {
       runId: id,
       secret: claim.executorSecret,
@@ -558,6 +596,7 @@ export class ExecutorRunner {
       version: claim.version,
       packageDigest: claim.packageDigest,
     }
+    this.log.info(`executor: running ${id}`)
     const going = this.run(claim, auth, self)
       .catch((error) => this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`))
       .finally(() => {
@@ -654,7 +693,9 @@ export class ExecutorRunner {
     if (state.ending) return this.stopped(state)
     await this.beat(state, "finishing")
     if (state.ending) return this.stopped(state)
-    const uploads = await this.upload(state, claim.limits.maxFileBytes)
+    // The runner's end lists its own files; a model-ended session shares what the model announced.
+    const files = out.runner ? await this.shared(folder) : this.announced(state.sessionId!)
+    const uploads = await this.upload(state, files, claim.limits.maxFileBytes)
     if (state.ending) return this.stopped(state)
     return {
       status: out.status,
@@ -662,6 +703,34 @@ export class ExecutorRunner {
       ...(out.error ? { error: out.error.slice(0, ERROR_MAX) } : {}),
       ...uploads,
     }
+  }
+
+  /** The files the session announced (`share_file`), as upload candidates. */
+  private announced(sessionId: string): ResultFile[] {
+    return (this.options.attachments?.(sessionId) ?? []).map((item) => ({
+      name: item.name,
+      path: item.path,
+      id: item.id,
+    }))
+  }
+
+  /**
+   * The files `.run/share.json` lists, each checked to be a regular file inside the run folder (no link or
+   * junction, `runFile`); a refused entry is uploaded as nothing and listed as omitted (PROGRAM-v5 C2).
+   */
+  private async shared(folder: string): Promise<ResultFile[]> {
+    const out: ResultFile[] = []
+    for (const [index, relative] of (await shareList(folder)).entries()) {
+      const file = await runFile(folder, relative)
+      const name = path.basename(relative.replaceAll("\\", "/"))
+      out.push({
+        name,
+        path: typeof file === "string" ? file : undefined,
+        id: `share:${index + 1}`,
+        ...(typeof file === "string" ? {} : { refused: file.refused }),
+      })
+    }
+    return out
   }
 
   /** The card's grant as the session's run scope, only when the installed package is the approved one. */
@@ -715,10 +784,12 @@ export class ExecutorRunner {
     if (listed.status >= 300) throw new Error(`skill list answered ${listed.status}`)
   }
 
-  /** Follows the turn to its end, or until a beat asks the run to stop (undefined then). */
-  private async follow(
-    state: Running,
-  ): Promise<{ status: "done" | "failed"; text?: string; error?: string } | undefined> {
+  /**
+   * Follows the turn to its end, or until a beat asks the run to stop (undefined then). Once the session is
+   * idle, the runner's own end (`.run/state.json` at `finish` or `capped`) wins over the model's last message:
+   * reply.md is the run text and `share.json` names the files (PROGRAM-v5 C2, v3 item 5).
+   */
+  private async follow(state: Running): Promise<Followed | undefined> {
     const sessionId = state.sessionId!
     let idle = 0
     while (idle < SETTLE_TRIES) {
@@ -729,6 +800,8 @@ export class ExecutorRunner {
         idle = 0
         continue
       }
+      const end = state.folder ? await runnerEnd(state.folder, TEXT_MAX).catch(() => undefined) : undefined
+      if (end) return ended(end)
       const context = await this.daemon.raw("GET", `/api/session/${sessionId}/context`)
       const out = outcome((context.body as { data?: unknown } | undefined)?.data)
       if (out) return out
@@ -845,20 +918,27 @@ export class ExecutorRunner {
   }
 
   /**
-   * E8 for the session's announced files: at most 12, each once; the rest are listed as omitted. A file over
+   * E8 for the run's result files: at most 12, each once; the rest are listed as omitted. A file over
    * the run's `maxFileBytes` is omitted before it is read. An answer that may have been lost (offline, 5xx)
    * or a `moved` version is sent again with the same `engineAttachmentId`, which E8 answers idempotently.
    */
-  private async upload(state: Running, maxFileBytes: number): Promise<Pick<FinishRequest, "files" | "omitted">> {
+  private async upload(
+    state: Running,
+    candidates: readonly ResultFile[],
+    maxFileBytes: number,
+  ): Promise<Pick<FinishRequest, "files" | "omitted">> {
     const files: string[] = []
     const omitted: { name: string; reason: string }[] = []
     const omit = (name: string, reason: string) =>
       omitted.push({ name: [...name].slice(0, OMITTED_NAME_MAX).join(""), reason })
-    const announced = this.options.attachments?.(state.sessionId!) ?? []
-    for (const [index, attachment] of announced.entries()) {
+    for (const [index, attachment] of candidates.entries()) {
       if (state.ending) break
       if (index >= MAX_RESULT_FILES) {
         omit(attachment.name, `over the ${MAX_RESULT_FILES}-file limit`)
+        continue
+      }
+      if (attachment.path === undefined) {
+        omit(attachment.name, attachment.refused ?? "not in the run folder")
         continue
       }
       try {

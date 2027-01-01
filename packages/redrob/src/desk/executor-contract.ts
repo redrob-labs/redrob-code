@@ -35,8 +35,24 @@ export const IMPORT_LIMITS = {
 
 /** File extensions the import accepts. */
 export const IMPORT_EXTENSIONS: readonly string[] = [
-  "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "hwp", "hwpx",
-  "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "csv", "json",
+  "pdf",
+  "docx",
+  "doc",
+  "xlsx",
+  "xls",
+  "pptx",
+  "ppt",
+  "hwp",
+  "hwpx",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "txt",
+  "md",
+  "csv",
+  "json",
 ]
 
 /** At most this many result files are uploaded; the rest go into `omitted`. */
@@ -84,7 +100,12 @@ export type ClaimResult = {
   readonly id: string
   readonly version: number
   readonly status: RunStatus
-  readonly skill: { readonly name: string; readonly version: string; readonly entry: string | null; readonly fingerprint: string }
+  readonly skill: {
+    readonly name: string
+    readonly version: string
+    readonly entry: string | null
+    readonly fingerprint: string
+  }
   readonly executorSecret?: string
   readonly requestText: string
   readonly attachments: readonly RunInput[]
@@ -200,6 +221,21 @@ export const PREVIEW_LIMITS = {
 /** Runner state and journal files under the run folder. */
 export const RUNNER_STATE_FILE = ".run/state.json"
 export const RUNNER_EVENTS_FILE = ".run/events.jsonl"
+/**
+ * Written by the runner at `finish` and at the build-cap `capped` stage (PROGRAM-v5 D7): the run's files to
+ * upload, as paths inside the run folder (`["out.docx", "report.md"]` or `{ "files": [...] }`).
+ */
+export const RUNNER_SHARE_FILE = ".run/share.json"
+/**
+ * The runner's answer text, posted as the run text instead of the model's last message once the runner's
+ * stage is `finish` or `capped` and the session is idle (PROGRAM-v5 C2).
+ */
+export const RUNNER_REPLY_FILE = "reply.md"
+
+/** Finish `error` when the offered package is not installed here after one index refresh (PROGRAM-v5 C3). */
+export const PACKAGE_UNAVAILABLE = "package_unavailable"
+export const REPLY_MISSING_TEXT = "The runner finished without writing reply.md."
+export const BUILD_CAPPED_TEXT = "The build cap was reached; the document did not pass its checks."
 /** Interval at which the engine tails the runner journal (a local file read; Chat calls only for new lines). */
 export const EVENT_TAIL_MS = 1_000
 
