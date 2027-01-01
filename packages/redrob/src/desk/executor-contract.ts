@@ -211,8 +211,9 @@ export const RUNNER_SHARE_FILE = ".run/share.json"
  */
 export const RUNNER_REPLY_FILE = "reply.md"
 
-/** Finish `error` when the offered package is not installed here after one index refresh (PROGRAM-v5 C3). */
+/** Finish reason when the offered package is not installed after one index refresh (PROGRAM-v5 C3). */
 export const PACKAGE_UNAVAILABLE = "package_unavailable"
+export const PACKAGE_UNAVAILABLE_TEXT = "This skill changed before it could run. Run it again from Chat."
 export const REPLY_MISSING_TEXT = "The runner finished without writing reply.md."
 export const BUILD_CAPPED_TEXT = "The build cap was reached; the document did not pass its checks."
 /** Interval at which the engine tails the runner journal (a local file read; Chat calls only for new lines). */

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
@@ -11,7 +11,7 @@ import {
 } from "../../src/desk/executor"
 import {
   BUILD_CAPPED_TEXT,
-  PACKAGE_UNAVAILABLE,
+  PACKAGE_UNAVAILABLE_TEXT,
   REPLY_MISSING_TEXT,
   RUN_CAPABILITY,
   type ClaimRequest,
@@ -279,6 +279,18 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
     expect(server.finishes[0]!.omitted).toEqual([{ name: "b.txt", reason: "a link" }])
   })
 
+  test("an unreadable share.json is reported as omitted", async () => {
+    await machine()
+    const server = fakeChat()
+    const daemon = fakeDaemon(server.calls, async (folder) => {
+      await runnerFiles(folder, "finish", "done", [])
+      await writeFile(path.join(folder, ".run", "share.json"), "not json")
+    })
+    const { r } = await runner(server.chat, daemon)
+    await wakeAndSettle(r)
+    expect(server.finishes[0]!.omitted).toEqual([{ name: "share.json", reason: "unreadable" }])
+  })
+
   test("a run file read refuses a file other than the one the path rule checked", async () => {
     const folder = await mkdtemp(path.join(tmpdir(), "swap-"))
     const outside = await mkdtemp(path.join(tmpdir(), "outside-"))
@@ -291,6 +303,22 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
       await symlink(path.join(outside, "secret.txt"), found.file)
       const read = await readCapped(found.file, 1000, found.id).catch((error: Error) => error.message)
       expect(read).toBe("the file changed")
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test("a hard link to a file outside the run folder is refused", async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), "hardlink-"))
+    const outside = await mkdtemp(path.join(tmpdir(), "outside-"))
+    try {
+      await writeFile(path.join(outside, "secret.txt"), "outside-secret")
+      await link(path.join(outside, "secret.txt"), path.join(folder, "out.txt"))
+      const found = await runFile(folder, "out.txt")
+      if ("refused" in found) throw new Error(found.refused)
+      const read = await readCapped(found.file, 1000, found.id).catch((error: Error) => error.message)
+      expect(read).toBe("a hard link")
     } finally {
       await rm(folder, { recursive: true, force: true })
       await rm(outside, { recursive: true, force: true })
@@ -329,7 +357,9 @@ describe("package missing at wake (PROGRAM-v5 C3)", () => {
       },
     ])
     expect(server.calls).toEqual(["claim", "finish failed"])
-    expect(server.finishes).toEqual([{ completionVersion: 1, status: "failed", error: PACKAGE_UNAVAILABLE }])
+    expect(server.finishes).toEqual([
+      { completionVersion: 1, status: "failed", error: PACKAGE_UNAVAILABLE_TEXT },
+    ])
     expect((await journal()).runs).toEqual({})
   })
 
@@ -352,9 +382,15 @@ describe("runner end readers", () => {
       expect(await runnerEnd(folder, 1000)).toBeUndefined()
       await runnerFiles(folder, "finish", "  reply  ", { files: ["a", 3, ""] })
       expect(await runnerEnd(folder, 1000)).toEqual({ stage: "finish", text: "reply" })
+      await writeFile(path.join(folder, "reply.md"), "가나다라마")
+      expect(await runnerEnd(folder, 7)).toEqual({ stage: "finish", text: "가나" })
       expect(await shareList(folder)).toEqual(["a"])
+      await rm(path.join(folder, ".run", "share.json"))
+      expect(await shareList(folder)).toBeUndefined()
+      await writeFile(path.join(folder, ".run", "share.json"), "x".repeat(64 * 1024 + 1))
+      expect(await shareList(folder)).toBeUndefined()
       await writeFile(path.join(folder, ".run", "share.json"), "not json")
-      expect(await shareList(folder)).toEqual([])
+      expect(await shareList(folder)).toBeUndefined()
       await writeFile(path.join(folder, ".run", "share.json"), JSON.stringify([path.join(folder, "sub", "b.docx")]))
       expect(await shareList(folder)).toEqual([path.join("sub", "b.docx")])
     } finally {

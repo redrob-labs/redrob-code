@@ -63,18 +63,24 @@ export function sniff(head: Uint8Array): string | undefined {
 type FileId = { readonly dev: bigint; readonly ino: bigint }
 
 /**
- * A regular file's bytes through one handle; undefined when it exceeds `max`. With `expected`, the opened
- * file must be that checked file, or the read throws.
+ * A regular file's bytes through one handle. Oversize input is undefined unless `overflow` is `truncate`. With
+ * `expected`, the opened file must be that checked file with no other hard links, or the read throws.
  */
-export async function readCapped(file: string, max: number, expected?: FileId): Promise<Uint8Array | undefined> {
+export async function readCapped(
+  file: string,
+  max: number,
+  expected?: FileId,
+  overflow: "refuse" | "truncate" = "refuse",
+): Promise<Uint8Array | undefined> {
   const handle = await open(file, "r")
   try {
     const info = await handle.stat({ bigint: true })
     if (!info.isFile()) throw new Error("not a regular file")
     // A link or junction swapped in after the check opens another file (review v5 F-101).
     if (expected && (info.dev !== expected.dev || info.ino !== expected.ino)) throw new Error("the file changed")
-    if (info.size > BigInt(max)) return undefined
-    const size = Number(info.size)
+    if (expected && info.nlink > 1n) throw new Error("a hard link")
+    if (info.size > BigInt(max) && overflow === "refuse") return undefined
+    const size = Math.min(Number(info.size), max)
     const bytes = new Uint8Array(size)
     const { bytesRead } = await handle.read(bytes, 0, size, 0)
     return bytes.subarray(0, bytesRead)
@@ -130,10 +136,15 @@ type FileRefusal = { readonly refused: string; readonly kind: "refused" | "too_l
  * A run file's bytes through one handle, at most `max`: the path rule checked before and after the read, and the
  * opened file the one the rule checked.
  */
-export async function readRunFile(folder: string, relative: unknown, max: number): Promise<Uint8Array | FileRefusal> {
+export async function readRunFile(
+  folder: string,
+  relative: unknown,
+  max: number,
+  overflow: "refuse" | "truncate" = "refuse",
+): Promise<Uint8Array | FileRefusal> {
   const found = await runFile(folder, relative)
   if ("refused" in found) return { ...found, kind: "refused" }
-  const bytes = await readCapped(found.file, max, found.id).catch(() => null)
+  const bytes = await readCapped(found.file, max, found.id, overflow).catch(() => null)
   if (bytes === undefined) return { refused: "too large", kind: "too_large" }
   if (bytes === null) return { refused: "missing", kind: "refused" }
   // A component swapped for a link while the file was open.
@@ -171,33 +182,33 @@ export type RunnerEnd = { readonly stage: "finish" | "capped"; readonly text?: s
 
 /**
  * The runner's end, or undefined while its stage is not `finish` or `capped`. reply.md is read with the
- * run-file rule (inside the run folder, no link) and capped at `replyMax` bytes.
+ * run-file rule (inside the run folder, no link) and truncated at a UTF-8 boundary to `replyMax` bytes.
  */
 export async function runnerEnd(folder: string, replyMax: number): Promise<RunnerEnd | undefined> {
   const { stage } = await runnerState(folder)
   if (stage !== "finish" && stage !== "capped") return undefined
-  const bytes = await readRunFile(folder, RUNNER_REPLY_FILE, replyMax).catch(() => undefined)
-  const text = bytes instanceof Uint8Array ? new TextDecoder().decode(bytes).trim() : ""
+  const bytes = await readRunFile(folder, RUNNER_REPLY_FILE, replyMax, "truncate").catch(() => undefined)
+  const text = bytes instanceof Uint8Array ? new TextDecoder().decode(bytes, { stream: true }).trim() : ""
   return { stage, ...(text ? { text } : {}) }
 }
 
 /**
  * The files `.run/share.json` lists, as the runner wrote them: a JSON array of paths or `{ "files": [...] }`.
  * An absolute path inside the run folder becomes relative to it; every entry is checked by `runFile` at
- * upload. Empty when the file is missing or malformed.
+ * upload. Undefined when share.json is missing, too large, or malformed.
  */
-export async function shareList(folder: string): Promise<string[]> {
+export async function shareList(folder: string): Promise<string[] | undefined> {
   const bytes = await readRunFile(folder, RUNNER_SHARE_FILE, STATE_MAX).catch(() => undefined)
-  if (!(bytes instanceof Uint8Array)) return []
+  if (!(bytes instanceof Uint8Array)) return undefined
   try {
     const value = JSON.parse(new TextDecoder().decode(bytes)) as unknown
     const list = Array.isArray(value) ? value : (value as { files?: unknown } | null)?.files
-    if (!Array.isArray(list)) return []
+    if (!Array.isArray(list)) return undefined
     return list
       .filter((item): item is string => typeof item === "string" && item.length > 0)
       .map((item) => (path.isAbsolute(item) && inside(folder, item) ? path.relative(folder, item) : item))
   } catch {
-    return []
+    return undefined
   }
 }
 

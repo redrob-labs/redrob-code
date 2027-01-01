@@ -45,6 +45,7 @@ import {
   INTERRUPT_WAIT_MS,
   MAX_RESULT_FILES,
   PACKAGE_UNAVAILABLE,
+  PACKAGE_UNAVAILABLE_TEXT,
   REPLY_MISSING_TEXT,
   RUN_CAPABILITY,
   SESSION_METADATA_KEY,
@@ -425,8 +426,10 @@ type Result = Omit<FinishRequest, "completionVersion">
 /** How the session ended; `runner` when the runner's state ended it, so its files come from share.json. */
 type Followed = { status: "done" | "failed"; text?: string; error?: string; runner?: true }
 
-/** A file to upload at the end: announced by the model, or listed by the runner (`path` relative to `folder`). */
-type ResultFile = { readonly name: string; readonly path: string; readonly id: string; readonly folder?: string }
+/** A runner-listed or model-announced result, or a runner manifest that could not be read. */
+type ResultFile =
+  | { readonly name: string; readonly path: string; readonly id: string; readonly folder?: string }
+  | { readonly name: string; readonly reason: string }
 
 /**
  * PURE. The run's outcome from the runner's end: `finish` is done with reply.md as the text (failed without
@@ -597,7 +600,7 @@ export class ExecutorRunner {
       packageDigest: claim.packageDigest,
     }
     if (unavailable) {
-      await this.report(auth, { completionVersion: 1, status: "failed", error: PACKAGE_UNAVAILABLE }).catch((error) =>
+      await this.report(auth, { completionVersion: 1, status: "failed", error: PACKAGE_UNAVAILABLE_TEXT }).catch((error) =>
         this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`),
       )
       this.log.info(`executor: run ${id} failed (${PACKAGE_UNAVAILABLE})`)
@@ -727,7 +730,9 @@ export class ExecutorRunner {
    * nothing and listed as omitted (PROGRAM-v5 C2).
    */
   private async shared(folder: string): Promise<ResultFile[]> {
-    return (await shareList(folder)).map((relative, index) => ({
+    const listed = await shareList(folder)
+    if (!listed) return [{ name: "share.json", reason: "unreadable" }]
+    return listed.map((relative, index) => ({
       name: path.basename(relative.replaceAll("\\", "/")),
       path: relative,
       id: `share:${index + 1}`,
@@ -935,6 +940,10 @@ export class ExecutorRunner {
       omitted.push({ name: [...name].slice(0, OMITTED_NAME_MAX).join(""), reason })
     for (const [index, attachment] of candidates.entries()) {
       if (state.ending) break
+      if ("reason" in attachment) {
+        omit(attachment.name, attachment.reason)
+        continue
+      }
       if (index >= MAX_RESULT_FILES) {
         omit(attachment.name, `over the ${MAX_RESULT_FILES}-file limit`)
         continue
