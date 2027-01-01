@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, mock } from "bun:test"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
-import { Effect, Layer } from "effect"
+import { Effect, Exit, Layer } from "effect"
 import { Session as SessionNs } from "@/session/session"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
-import { httpApiLayer, requestInDirectory } from "./httpapi-layer"
+import { httpApiLayer, request, requestInDirectory } from "./httpapi-layer"
 
 const it = testEffect(Layer.mergeAll(LayerNode.compile(SessionNs.node), httpApiLayer))
 
@@ -67,6 +67,63 @@ describe("session action routes", () => {
         expect(((yield* reset.json) as SessionNs.Info).metadata).toEqual({})
 
         yield* SessionNs.Service.use((svc) => svc.remove(fork.id).pipe(Effect.ignore))
+        yield* SessionNs.Service.use((svc) => svc.remove(session.id).pipe(Effect.ignore))
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "hand-off run metadata is kept by the desk's create and cannot change",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "Content-Type": "application/json" }
+        const redrob = { runId: "run-1", skill: "kbd" }
+
+        // The desk executor's create (desk/executor.ts): the folder in the query, the run fields in the body.
+        const created = yield* request(`/session?directory=${encodeURIComponent(test.directory)}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ metadata: { redrob } }),
+        })
+        expect(created.status).toBe(200)
+        const session = (yield* created.json) as SessionNs.Info
+        expect(session.metadata).toEqual({ redrob })
+        expect(session.directory).toBe(test.directory)
+
+        // Other metadata may change around the run fields.
+        const kept = yield* requestInDirectory(`/session/${session.id}`, test.directory, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ metadata: { redrob, tag: "x" } }),
+        })
+        expect(kept.status).toBe(200)
+
+        // Changing or removing a run field is refused and changes nothing.
+        const exit = yield* SessionNs.Service.use((svc) =>
+          svc.setMetadata({ sessionID: session.id, metadata: { redrob: { ...redrob, skill: "other" } } }),
+        ).pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain(
+          "Session metadata field redrob.skill cannot change",
+        )
+        for (const next of [
+          { ...redrob, runId: "run-2" },
+          { runId: "run-1" },
+          { ...redrob, skill: "other" },
+        ]) {
+          const refused = yield* requestInDirectory(`/session/${session.id}`, test.directory, {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ title: "renamed", metadata: { redrob: next } }),
+          })
+          expect(refused.status).toBe(400)
+        }
+        const fetched = yield* requestInDirectory(`/session/${session.id}`, test.directory)
+        const unchanged = (yield* fetched.json) as SessionNs.Info
+        expect(unchanged.metadata).toEqual({ redrob, tag: "x" })
+        expect(unchanged.title).toBe(session.title)
+
         yield* SessionNs.Service.use((svc) => svc.remove(session.id).pipe(Effect.ignore))
       }),
     { git: true },

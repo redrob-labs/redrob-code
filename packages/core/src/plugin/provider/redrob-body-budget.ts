@@ -578,6 +578,10 @@ export interface ConsoleAttempt {
   readonly budgeted: boolean
   /** Bytes the budgeter cut from the original body. */
   readonly cutBytes: number
+  /** Bytes on the wire after content encoding; equals `bytes` for a plain body. V2 runner only. */
+  readonly wireBytes?: number
+  /** Content encoding of the sent body. V2 runner only. */
+  readonly encoding?: "gzip" | "identity"
 }
 
 /**

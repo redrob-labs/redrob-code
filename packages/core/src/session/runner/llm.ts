@@ -16,6 +16,7 @@ import { EventV2 } from "../../event"
 import { Location } from "../../location"
 import { ModelV2 } from "../../model"
 import { PermissionV2 } from "../../permission"
+import { RunScope } from "../../permission/run-scope"
 import { ProviderV2 } from "../../provider"
 import { QuestionV2 } from "../../question"
 import { SystemContext } from "../../system-context/index"
@@ -37,6 +38,7 @@ import { SessionRunnerModel } from "./model"
 import { createLLMEventPublisher } from "./publish-llm-event"
 import { toLLMMessages } from "./to-llm-message"
 import { MAX_STEPS_PROMPT } from "./max-steps"
+import { MutationOrder } from "./mutation-order"
 import { Snapshot } from "../../snapshot"
 import { makeLocationNode } from "../../effect/app-node"
 import { Mask } from "../../privacy/mask"
@@ -245,6 +247,7 @@ const layer = Layer.effect(
       const agent = yield* agents.select(session.agent)
       const initialized = yield* SessionContextEpoch.initialize(db, loadSystemContext(agent), session.id)
       const toolFibers = yield* FiberSet.make<void, ToolOutputStore.Error>()
+      const mutationOrder = MutationOrder.make(location.directory)
       let needsContinuation = false
       let currentStep = step
       if (promotion) {
@@ -263,7 +266,9 @@ const layer = Layer.effect(
       const entries = yield* SessionHistory.entriesForRunner(db, session.id, system.baselineSeq)
       const context = entries.map((entry) => entry.message)
       const isLastStep = agent.info?.steps !== undefined && currentStep >= agent.info.steps
-      const toolMaterialization = isLastStep ? undefined : yield* tools.materialize(agent.info?.permissions)
+      // A run scope whose package declares `shell: none` gets no bash (SPEC-WAVE-C D-2).
+      const exclude = RunScope.get(session.id)?.shell === "none" ? ["bash"] : undefined
+      const toolMaterialization = isLastStep ? undefined : yield* tools.materialize(agent.info?.permissions, exclude)
       const promptCacheKey = /^ses_[0-9a-f]{64}$/.test(session.id) ? session.id.slice(4) : session.id
       const privacy = yield* privacyService.get()
       const vault = privacy.mode === "off" ? undefined : vaultFor(session.id)
@@ -330,14 +335,18 @@ const layer = Layer.effect(
             }
             needsContinuation = true
             const assistantMessageID = yield* publisher.assistantMessageID(event.id)
+            // Reserved here, in stream order, before the call's fiber starts.
+            const slot = yield* mutationOrder.reserve(event)
             yield* Effect.uninterruptibleMask((restore) =>
               restore(
-                toolMaterialization.settle({
-                  sessionID: session.id,
-                  agent: agent.id,
-                  assistantMessageID,
-                  call: event,
-                }),
+                slot(
+                  toolMaterialization.settle({
+                    sessionID: session.id,
+                    agent: agent.id,
+                    assistantMessageID,
+                    call: event,
+                  }),
+                ),
               ).pipe(
                 Effect.flatMap((settlement) =>
                   publish(

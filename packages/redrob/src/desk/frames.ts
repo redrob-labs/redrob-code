@@ -8,8 +8,11 @@
  *                              header = {"senderId":..,"targetId"?:..,"namespace":..}
  *
  * Namespaces the desk uses: `desk.announce`, `desk.machine` (both plain JSON), `desk.hello`,
- * `desk.accept`, `desk.pending`, `desk.denied`, `desk.msg` (sealed).
+ * `desk.accept`, `desk.pending`, `desk.denied`, `desk.msg` (sealed), and `desk.run` (plain JSON,
+ * sent by the relay itself to wake one connection for an executor run).
  */
+import type { DeskRunPayload } from "./executor-contract"
+
 export const RELAY_PROTOCOL_VERSION = 1
 export const MAX_RELAY_FRAME_BYTES = 8 * 1024 * 1024
 const HEADER_PREFIX_BYTES = 5
@@ -105,6 +108,10 @@ export type MachineFrame = {
   readonly sessions: number
   /** Permission requests waiting for an answer. */
   readonly approvals: number
+  /** What this engine can do beyond the basics (`run-claim/1`); absent from older engines. */
+  readonly caps?: readonly string[]
+  /** This engine's installation version; absent from older engines. */
+  readonly version?: string
 }
 
 export function encodeMachine(frame: MachineFrame): Uint8Array {
@@ -120,7 +127,32 @@ export function decodeMachine(payload: Uint8Array): MachineFrame | null {
   if (typeof machineId !== "string" || typeof name !== "string" || typeof os !== "string") return null
   if (kind !== "desktop" && kind !== "server" && kind !== "cloud") return null
   if (typeof online !== "boolean" || typeof sessions !== "number" || typeof approvals !== "number") return null
-  return { v: 1, machineId, name, kind, os, online, sessions, approvals }
+  const { caps, version } = value
+  return {
+    v: 1,
+    machineId,
+    name,
+    kind,
+    os,
+    online,
+    sessions,
+    approvals,
+    ...(Array.isArray(caps) && caps.every((c) => typeof c === "string") ? { caps: caps as string[] } : {}),
+    ...(typeof version === "string" ? { version } : {}),
+  }
+}
+
+/** A `desk.run` wake payload (executor-contract.ts `DeskRunPayload`); null when it is not one. */
+export function decodeRun(payload: Uint8Array): DeskRunPayload | null {
+  if (payload.byteLength > MAX_HEADER_BYTES) return null
+  const value = parse(new TextDecoder().decode(payload))
+  if (!record(value) || value.v !== 1) return null
+  const { runId, nonce, skill, digest } = value
+  if (typeof runId !== "string" || !/^[0-9a-f-]{36}$/i.test(runId)) return null
+  if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return null
+  if (typeof skill !== "string" || !skill || skill.length > 120) return null
+  if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) return null
+  return { v: 1, runId, nonce, skill, digest }
 }
 
 export function encodeAction(

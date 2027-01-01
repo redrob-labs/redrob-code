@@ -1,4 +1,3 @@
-import fs from "node:fs"
 import path from "node:path"
 import { Global } from "@redrob-code/core/global"
 import { Effect } from "effect"
@@ -6,6 +5,7 @@ import { effectCmd } from "../effect-cmd"
 import { withNetworkOptions, resolveNetworkOptions } from "../network"
 import { Flag } from "@redrob-code/core/flag/flag"
 import { InstallationVersion } from "@redrob-code/core/installation/version"
+import { DaemonFolder } from "../../daemon/folder"
 
 // The startup handshake Redrob Work depends on.
 //
@@ -49,11 +49,12 @@ export const ServeCommand = effectCmd({
     // whole life, blocking the app's Windows update. Requests carry their own directory.
     // A request without one falls back to the cwd, so the cwd is an empty folder of our own, not
     // the home folder: on macOS, indexing and watching ~ asks for Desktop, Documents, Downloads,
-    // Photos and every other protected folder the moment an app starts the daemon.
+    // Photos and every other protected folder the moment an app starts the daemon. The folder's
+    // own redrob.json turns snapshots off there (daemon/folder.ts).
     if (register) {
       try {
         const idle = path.join(Global.Path.data, "daemon")
-        fs.mkdirSync(idle, { recursive: true })
+        DaemonFolder.prepare(idle)
         process.chdir(idle)
       } catch {
         /* keep the inherited cwd */

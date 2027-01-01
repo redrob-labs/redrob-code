@@ -653,6 +653,11 @@ export class Forwarder {
     this.roots = new Roots(daemon)
   }
 
+  /** The files a session announced (`session.next.attachment`), oldest first: an executor run's results. */
+  attachmentsOf(sessionID: string): Attachment[] {
+    return [...(this.attachments.get(sessionID)?.values() ?? [])]
+  }
+
   /** Permission requests waiting for an answer, as far as the bus has said since the forwarder started. */
   approvals(): number {
     return this.asked.size
