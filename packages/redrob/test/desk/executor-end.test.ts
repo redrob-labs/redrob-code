@@ -224,12 +224,14 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
     const daemon = fakeDaemon(server.calls, async (folder) => {
       await writeFile(path.join(folder, "out.docx"), "PK-bytes")
       await symlink(path.join(outside, "secret.txt"), path.join(folder, "linked.txt"))
+      await link(path.join(outside, "secret.txt"), path.join(folder, "hardlinked.txt"))
       await symlink(outside, path.join(folder, "joined"), "junction")
       await runnerFiles(folder, "finish", "done", [
         path.join(folder, "out.docx"),
         "../" + path.basename(outside) + "/secret.txt",
         path.join(outside, "secret.txt"),
         "linked.txt",
+        "hardlinked.txt",
         "joined/secret.txt",
         "missing.md",
       ])
@@ -241,6 +243,7 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
     const finish = server.finishes[0]!
     expect(finish.files).toEqual(["att-share:1"])
     expect(finish.omitted?.map((o) => o.name).sort()).toEqual([
+      "hardlinked.txt",
       "linked.txt",
       "missing.md",
       "secret.txt",
@@ -248,6 +251,7 @@ describe("executor end at the runner's finish (PROGRAM-v5 C2)", () => {
       "secret.txt",
     ])
     expect(finish.omitted?.find((o) => o.name === "linked.txt")?.reason).toBe("a link")
+    expect(finish.omitted?.find((o) => o.name === "hardlinked.txt")?.reason).toBe("a hard link")
     expect(finish.omitted?.filter((o) => o.reason === "a link")).toHaveLength(2)
   })
 

@@ -144,9 +144,14 @@ export async function readRunFile(
 ): Promise<Uint8Array | FileRefusal> {
   const found = await runFile(folder, relative)
   if ("refused" in found) return { ...found, kind: "refused" }
-  const bytes = await readCapped(found.file, max, found.id, overflow).catch(() => null)
+  const bytes = await readCapped(found.file, max, found.id, overflow).catch(
+    (error: unknown): FileRefusal => ({
+      refused: error instanceof Error ? error.message : "missing",
+      kind: "refused",
+    }),
+  )
   if (bytes === undefined) return { refused: "too large", kind: "too_large" }
-  if (bytes === null) return { refused: "missing", kind: "refused" }
+  if (!(bytes instanceof Uint8Array)) return bytes
   // A component swapped for a link while the file was open.
   const again = await runFile(folder, relative)
   return "file" in again && same(again.file, found.file)
