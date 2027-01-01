@@ -4,8 +4,12 @@
  * uploads results and finishes it. Frozen contract shared by the builders: types and constants only.
  */
 
-/** Capability this engine advertises in `desk.machine` `caps` once it can claim runs. */
-export const RUN_CAPABILITY = "run-claim/1"
+/**
+ * Capability this engine advertises in `desk.machine` `caps` and sends with each claim. `/2` (PROGRAM-v5):
+ * the write-then-run barrier, the end on the runner's `finish`/`capped` with `share.json` uploads and reply.md,
+ * and `package_unavailable`. Chat routes PC runs only to a `/2` engine; `/1` is an old engine.
+ */
+export const RUN_CAPABILITY = "run-claim/2"
 /** Relay namespace of the wake frame. */
 export const DESK_RUN_NAMESPACE = "desk.run"
 /** The only sender a wake frame is accepted from. */

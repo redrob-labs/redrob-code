@@ -108,7 +108,7 @@ export type MachineFrame = {
   readonly sessions: number
   /** Permission requests waiting for an answer. */
   readonly approvals: number
-  /** What this engine can do beyond the basics (`run-claim/1`); absent from older engines. */
+  /** What this engine can do beyond the basics (`RUN_CAPABILITY`, executor-contract.ts); absent from older engines. */
   readonly caps?: readonly string[]
   /** This engine's installation version; absent from older engines. */
   readonly version?: string
