@@ -64,6 +64,7 @@ import {
 import type { Attachment } from "./forward"
 import { EVERY_MS, NO_ANSWER, READ_ONLY, outcome } from "./hive"
 import type { Logger } from "./relay"
+import { chooseRunModel, consoleModels, type ModelPrices } from "./run-model"
 import { documentsDir, makeRunFolder, runRoot } from "./run-root"
 import { deskHome, machine, type Machine } from "./settings"
 
@@ -112,6 +113,8 @@ export type ExecutorOptions = {
   readonly note?: (folder: string, sessionId: string, text: string) => Promise<boolean>
   /** Installs the card's package from the console library (`Discovery.installOne`); default over the app runtime. */
   readonly install?: (skill: string, digest: string) => Promise<void>
+  /** The Console model listing the run model is checked against (M1); default the engine's catalog. */
+  readonly models?: () => Promise<ModelPrices | undefined>
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -723,9 +726,11 @@ export class ExecutorRunner {
     })
 
     const metadata: SessionRunMetadata = { runId: claim.id, skill: claim.skill.name }
-    // The v1 create takes metadata (session/session.ts CreateInput); the v2 one takes only a location.
+    const model = await this.runModel(claim)
+    // The v1 create takes metadata and a model (session/session.ts CreateInput); the v2 one takes only a location.
     const created = await this.daemon.raw("POST", `/session?directory=${encodeURIComponent(folder)}`, {
       metadata: { [SESSION_METADATA_KEY]: metadata },
+      ...(model ? { model: { providerID: "redrob", id: model } } : {}),
     })
     const body = created.body as { id?: unknown; data?: { id?: unknown } } | undefined
     const sessionId = typeof body?.id === "string" ? body.id : body?.data?.id
@@ -807,6 +812,30 @@ export class ExecutorRunner {
       id: `share:${index + 1}`,
       folder,
     }))
+  }
+
+  /**
+   * M1: the model the manifest names, when the grant was accepted, the installed package is the card's, its manifest
+   * names the card's skill and version, and the Console listing prices it at or below the default. Undefined leaves
+   * the engine's default.
+   */
+  private async runModel(claim: ClaimResult): Promise<string | undefined> {
+    if (!claim.grantAccepted) return undefined
+    const pkg = await this.installed(claim.skill.name)
+    if (!pkg || pkg.digest !== claim.packageDigest) return undefined
+    const manifest = RunScope.manifest(claim.skill.name, pkg.root, pkg.digest)
+    if (!manifest?.runModel || manifest.name !== claim.skill.name || manifest.version !== claim.skill.version)
+      return undefined
+    const listing = await (this.options.models ?? consoleModels)().catch((error) => {
+      this.log.warn(`executor: model listing unavailable: ${message(error)}`)
+      return undefined
+    })
+    const chosen = chooseRunModel(manifest.runModel, listing)
+    if (chosen !== manifest.runModel) {
+      this.log.warn(`executor: run model ${manifest.runModel} of ${claim.skill.name} not accepted; default used`)
+      return undefined
+    }
+    return chosen
   }
 
   /** The card's grant as the session's run scope, only when the installed package is the approved one. */
