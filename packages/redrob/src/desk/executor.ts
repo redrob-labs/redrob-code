@@ -855,9 +855,22 @@ export class ExecutorRunner {
   private async follow(state: Running): Promise<Followed | undefined> {
     const sessionId = state.sessionId!
     let idle = 0
+    let stopping = false
     while (idle < SETTLE_TRIES) {
       await Bun.sleep(this.pollMs)
       if (state.ending) return undefined
+      // E3: the runner's terminal files (`finish`/`capped` state, a non-empty reply.md, a readable share.json)
+      // end the run before the model's next request; the session is interrupted once and the end taken when
+      // the interrupt confirms. An unconfirmed interrupt or any parse failure keeps today's path below.
+      if (!stopping && state.folder) {
+        const end = await runnerEnd(state.folder, TEXT_MAX).catch(() => undefined)
+        if (end?.text && (await shareList(state.folder)) !== undefined) {
+          stopping = true
+          const confirmed = await this.interrupt(sessionId).catch(() => false)
+          if (state.ending) return undefined
+          if (confirmed) return ended(end)
+        }
+      }
       const now = await this.daemon.raw("GET", "/api/session/active")
       if ((now.body as { data?: Record<string, unknown> } | undefined)?.data?.[sessionId] !== undefined) {
         idle = 0
