@@ -188,16 +188,51 @@ describe("executor stop at finish (PROGRAM-v6 E3)", () => {
     expect(server.finishes[0]).toMatchObject({ status: "done", text: "done" })
   })
 
-  test("a finish seen on an already idle session ends the run without a second interrupt", async () => {
+  test("a finish seen on an already idle session sends exactly one interrupt", async () => {
     await machine()
     const server = fakeChat()
-    const { daemon, session } = fakeDaemon(server.calls, async (folder) => {
+    let filesReady!: () => void
+    const ready = new Promise<void>((resolve) => (filesReady = resolve))
+    const { daemon, session } = fakeDaemon(server.calls, async (folder, active) => {
       await runnerFiles(folder, "finish", "done", [])
+      active.running = false
+      filesReady()
     })
-    const made = await runner(server.chat, daemon)
+    const made = await runner(server.chat, daemon, { pollMs: 50 })
     root = made.root
-    await wakeAndSettle(made.r)
-    expect(session.interrupts).toBeLessThanOrEqual(1)
+    const settled = wakeAndSettle(made.r)
+    await ready
+    expect(session.running).toBe(false)
+    await settled
+    expect(session.interrupts).toBe(1)
+    expect(server.finishes[0]).toMatchObject({ status: "done", text: "done" })
+  })
+
+  test("a 404 interrupt confirms an already idle session", async () => {
+    await machine()
+    const server = fakeChat()
+    let filesReady!: () => void
+    const ready = new Promise<void>((resolve) => (filesReady = resolve))
+    const { daemon, session } = fakeDaemon(server.calls, async (folder, active) => {
+      await runnerFiles(folder, "finish", "done", [])
+      active.running = false
+      filesReady()
+    })
+    const raw = daemon.raw
+    daemon.raw = (async (...args: Parameters<typeof raw>) => {
+      if (args[0] === "POST" && args[1].endsWith("/interrupt")) {
+        session.interrupts += 1
+        return { status: 404 }
+      }
+      return raw(...args)
+    }) as typeof daemon.raw
+    const made = await runner(server.chat, daemon, { pollMs: 50 })
+    root = made.root
+    const settled = wakeAndSettle(made.r)
+    await ready
+    expect(session.running).toBe(false)
+    await settled
+    expect(session.interrupts).toBe(1)
     expect(server.finishes[0]).toMatchObject({ status: "done", text: "done" })
   })
 })

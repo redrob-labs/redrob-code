@@ -78,38 +78,60 @@ describe("executor run model (PROGRAM-v6 M1)", () => {
     expect(body.model).toEqual({ providerID: "redrob", id: "claude-sonnet-5" })
   })
 
-  test("no runModel leaves the engine's default", async () => {
-    expect((await createdWith({})).model).toBeUndefined()
+  test("no runModel explicitly selects the priced default", async () => {
+    expect((await createdWith({})).model).toEqual({ providerID: "redrob", id: "claude-opus-5-5" })
   })
 
-  test("an invalid, unlisted or pricier model leaves the default", async () => {
-    expect((await createdWith({ runModel: "Claude Sonnet" })).model).toBeUndefined()
+  test("an invalid, unlisted or pricier model explicitly selects the priced default", async () => {
+    expect((await createdWith({ runModel: "Claude Sonnet" })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
     await cleanup(root)
-    expect((await createdWith({ runModel: "claude-haiku-9" })).model).toBeUndefined()
+    expect((await createdWith({ runModel: "claude-haiku-9" })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
     await cleanup(root)
-    expect((await createdWith({ runModel: "gpt-5.6-sol" })).model).toBeUndefined()
+    expect((await createdWith({ runModel: "gpt-5.6-sol" })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
   })
 
-  test("an unavailable listing leaves the default", async () => {
-    expect((await createdWith({ runModel: "claude-sonnet-5" }, { models: async () => undefined })).model).toBeUndefined()
+  test("an unavailable listing explicitly selects the default", async () => {
+    expect((await createdWith({ runModel: "claude-sonnet-5" }, { models: async () => undefined })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
     await cleanup(root)
     expect(
-      (await createdWith({ runModel: "claude-sonnet-5" }, { models: async () => Promise.reject(new Error("down")) })).model,
-    ).toBeUndefined()
+      (await createdWith({ runModel: "claude-sonnet-5" }, { models: async () => Promise.reject(new Error("down")) }))
+        .model,
+    ).toEqual({ providerID: "redrob", id: "claude-opus-5-5" })
   })
 
   test("an index entry that differs from the manifest is ignored; only the verified manifest names the model", async () => {
     const indexed = (model: string) => `---\nname: kbd\nmetadata:\n  run_model: ${model}\n---\n# kbd`
-    expect((await createdWith({}, { skillMd: indexed("claude-sonnet-5") })).model).toBeUndefined()
+    expect((await createdWith({}, { skillMd: indexed("claude-sonnet-5") })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
     await cleanup(root)
     expect(
       (await createdWith({ runModel: "claude-sonnet-5" }, { skillMd: indexed("claude-opus-5-5") })).model,
     ).toEqual({ providerID: "redrob", id: "claude-sonnet-5" })
   })
 
-  test("a card whose grant was not accepted, or whose version differs from the manifest, leaves the default", async () => {
-    expect((await createdWith({ runModel: "claude-sonnet-5" }, { grantAccepted: false })).model).toBeUndefined()
+  test("a rejected grant or manifest version explicitly selects the default", async () => {
+    expect((await createdWith({ runModel: "claude-sonnet-5" }, { grantAccepted: false })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
     await cleanup(root)
-    expect((await createdWith({ runModel: "claude-sonnet-5" }, { version: "1.1.0" })).model).toBeUndefined()
+    expect((await createdWith({ runModel: "claude-sonnet-5" }, { version: "1.1.0" })).model).toEqual({
+      providerID: "redrob",
+      id: "claude-opus-5-5",
+    })
   })
 })

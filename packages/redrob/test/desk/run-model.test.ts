@@ -22,7 +22,10 @@ describe("chooseRunModel", () => {
     expect(chooseRunModel("gpt-5.6-sol", listing)).toBe(DEFAULT)
     expect(chooseRunModel("free-ish", listing)).toBe(DEFAULT)
     expect(chooseRunModel("pricier-tier", listing)).toBe(DEFAULT)
-    expect(chooseRunModel("odd-tier-pricier", listing)).toBe(DEFAULT)
+  })
+
+  test("a model billed below the default at every context size is accepted", () => {
+    expect(chooseRunModel("odd-tier-pricier", listing)).toBe("odd-tier-pricier")
   })
 
   test("an unavailable listing, or a default without prices, falls back", () => {

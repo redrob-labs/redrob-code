@@ -47,23 +47,15 @@ const at = (model: ModelPrice, size: number): Rates =>
  * PURE. The model id to create the run's session with. `candidate` is the manifest's `runModel` (undefined when the
  * skill sets none); `listing` the Console models the engine holds (undefined when unavailable).
  */
-export function chooseRunModel(
-  candidate: string | undefined,
-  listing: ModelPrices | undefined,
-  fallback: string = CONSOLE_MODEL_ID,
-): string {
-  if (candidate === undefined || candidate === fallback || listing === undefined) return fallback
+export function chooseRunModel(candidate: string | undefined, listing: ModelPrices | undefined): string {
+  if (candidate === undefined || candidate === CONSOLE_MODEL_ID || listing === undefined) return CONSOLE_MODEL_ID
   const model = listing[candidate]
-  const reference = listing[fallback]
-  if (!model || !reference || !cheaper(model, reference)) return fallback
-  for (const tier of model.tiers ?? []) {
-    // A tier the default also prices is compared with it; one the default lacks is compared with its base rates.
-    const other = reference.tiers?.find((row) => row.tier.type === tier.tier.type && row.tier.size === tier.tier.size)
-    if (!cheaper(tier, other ?? reference)) return fallback
-  }
+  const reference = listing[CONSOLE_MODEL_ID]
+  if (!model || !reference || !cheaper(model, reference)) return CONSOLE_MODEL_ID
   // Past every context boundary of either model, the rates that apply there (as session.ts bills) are compared.
   for (const { tier } of [...(model.tiers ?? []), ...(reference.tiers ?? [])])
-    if (tier.type === "context" && !cheaper(at(model, tier.size + 1), at(reference, tier.size + 1))) return fallback
+    if (tier.type === "context" && !cheaper(at(model, tier.size + 1), at(reference, tier.size + 1)))
+      return CONSOLE_MODEL_ID
   return candidate
 }
 

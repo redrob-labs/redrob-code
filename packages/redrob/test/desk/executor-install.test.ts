@@ -181,11 +181,21 @@ describe("run prompt (PROGRAM-v6 A1 prompt line)", () => {
     expect(prompt(claim, "C:\\runs\\r1", inputs, false)).toBe(prompt(claim, "C:\\runs\\r1", inputs))
   })
 
-  test("the session prompt carries the preload result", async () => {
+  test("the session prompt carries a successful preload", async () => {
     await machine()
     const server = fakeChat()
     const { daemon, session } = fakeDaemon(server.calls, async () => undefined)
-    const made = await runner(server.chat, daemon, { preload: async () => false })
+    const made = await runner(server.chat, daemon, { preload: async () => true })
+    root = made.root
+    await wakeAndSettle(made.r)
+    expect(session.prompts[0]).toStartWith("Skill kbd (scripts/run.py) is already loaded")
+  })
+
+  test("the session prompt falls back to the run line when preload fails", async () => {
+    await machine()
+    const server = fakeChat()
+    const { daemon, session } = fakeDaemon(server.calls, async () => undefined)
+    const made = await runner(server.chat, daemon, { preload: async () => Promise.reject(new Error("failed")) })
     root = made.root
     await wakeAndSettle(made.r)
     expect(session.prompts[0]).toStartWith("Run skill kbd")

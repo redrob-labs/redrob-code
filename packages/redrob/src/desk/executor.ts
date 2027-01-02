@@ -18,6 +18,7 @@ import { Global } from "@redrob-code/core/global"
 import { InstallationVersion } from "@redrob-code/core/installation/version"
 import { MobileProfile } from "@redrob-code/core/permission/mobile"
 import { RunScope } from "@redrob-code/core/permission/run-scope"
+import { CONSOLE_MODEL_ID } from "@redrob-code/core/plugin/provider/redrob-constants"
 import { SkillActivation } from "@redrob-code/core/skill/activation"
 import { ChatError } from "./auth"
 import type { DaemonApi } from "./daemon"
@@ -730,7 +731,7 @@ export class ExecutorRunner {
     // The v1 create takes metadata and a model (session/session.ts CreateInput); the v2 one takes only a location.
     const created = await this.daemon.raw("POST", `/session?directory=${encodeURIComponent(folder)}`, {
       metadata: { [SESSION_METADATA_KEY]: metadata },
-      ...(model ? { model: { providerID: "redrob", id: model } } : {}),
+      model: { providerID: "redrob", id: model },
     })
     const body = created.body as { id?: unknown; data?: { id?: unknown } } | undefined
     const sessionId = typeof body?.id === "string" ? body.id : body?.data?.id
@@ -815,26 +816,23 @@ export class ExecutorRunner {
   }
 
   /**
-   * M1: the model the manifest names, when the grant was accepted, the installed package is the card's, its manifest
-   * names the card's skill and version, and the Console listing prices it at or below the default. Undefined leaves
-   * the engine's default.
+   * M1: the model priced for this run. An accepted manifest model is used only when the grant, installed package,
+   * manifest identity, and Console prices all match; every other path explicitly selects the priced default.
    */
-  private async runModel(claim: ClaimResult): Promise<string | undefined> {
-    if (!claim.grantAccepted) return undefined
+  private async runModel(claim: ClaimResult): Promise<string> {
+    if (!claim.grantAccepted) return CONSOLE_MODEL_ID
     const pkg = await this.installed(claim.skill.name)
-    if (!pkg || pkg.digest !== claim.packageDigest) return undefined
+    if (!pkg || pkg.digest !== claim.packageDigest) return CONSOLE_MODEL_ID
     const manifest = RunScope.manifest(claim.skill.name, pkg.root, pkg.digest)
     if (!manifest?.runModel || manifest.name !== claim.skill.name || manifest.version !== claim.skill.version)
-      return undefined
+      return CONSOLE_MODEL_ID
     const listing = await (this.options.models ?? consoleModels)().catch((error) => {
       this.log.warn(`executor: model listing unavailable: ${message(error)}`)
       return undefined
     })
     const chosen = chooseRunModel(manifest.runModel, listing)
-    if (chosen !== manifest.runModel) {
+    if (chosen !== manifest.runModel)
       this.log.warn(`executor: run model ${manifest.runModel} of ${claim.skill.name} not accepted; default used`)
-      return undefined
-    }
     return chosen
   }
 
