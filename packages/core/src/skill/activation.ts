@@ -3,12 +3,15 @@ export * as SkillActivation from "./activation"
 import path from "path"
 import { DateTime, Effect, Schema } from "effect"
 import { AgentV2 } from "../agent"
+import { ConfigMarkdown } from "../config/markdown"
 import { EventV2 } from "../event"
 import { FSUtil } from "../fs-util"
 import { Location } from "../location"
 import { PermissionV2 } from "../permission"
 import { MobileProfile } from "../permission/mobile"
+import { RunScope } from "../permission/run-scope"
 import { PermissionSaved } from "../permission/saved"
+import { AbsolutePath } from "../schema"
 import { SessionV2 } from "../session"
 import { SessionEvent } from "../session/event"
 import { SessionMessage } from "../session/message"
@@ -80,6 +83,30 @@ const load = Effect.fnUntraced(function* (fs: FSUtil.Interface, skill: SkillV2.I
   return { name: skill.name, directory, output: toModelOutput(skill, files) } satisfies Loaded
 })
 
+/**
+ * The skill as installed at `root` (its SKILL.md text and location), keeping the listed entry's other fields;
+ * none when the root has no readable SKILL.md, so a scoped run never loads another tree's copy.
+ */
+const atRoot = Effect.fnUntraced(function* (
+  fs: FSUtil.Interface,
+  root: string,
+  name: string,
+  listed: SkillV2.Info | undefined,
+) {
+  const location = path.join(root, "SKILL.md")
+  const text = yield* fs.readFileStringSafe(location).pipe(Effect.orElseSucceed(() => undefined))
+  const markdown = text === undefined ? undefined : ConfigMarkdown.parseOption(text)
+  if (!markdown) return undefined
+  const description = (markdown.data as { description?: unknown } | undefined)?.description
+  return {
+    ...listed,
+    name,
+    ...(typeof description === "string" ? { description } : {}),
+    location: AbsolutePath.make(location),
+    content: markdown.content,
+  } satisfies SkillV2.Info
+})
+
 /** The skill tool's load: asks for the `skill` permission when the rules say so. */
 export const activate = Effect.fn("SkillActivation.activate")(function* (
   services: {
@@ -114,7 +141,11 @@ export const preload = Effect.fn("SkillActivation.preload")(function* (input: {
     saved: yield* PermissionSaved.Service,
   })
   return yield* Effect.gen(function* () {
-    const skill = (yield* skills.list()).find((item) => item.name === input.name)
+    const listed = (yield* skills.list()).find((item) => item.name === input.name)
+    // A hand-off session reads the skill from its run scope root, so the scope and the text the model
+    // follows are one folder even when the index has moved on (PROGRAM-v6 H1 item 4).
+    const scope = RunScope.get(input.sessionID)
+    const skill = scope?.skill === input.name ? yield* atRoot(fs, scope.root, input.name, listed) : listed
     if (!skill) return false
     if ((yield* evaluateInput(request(skill, input))).effect !== "allow") return false
     const loaded = yield* load(fs, skill, input.sessionID)

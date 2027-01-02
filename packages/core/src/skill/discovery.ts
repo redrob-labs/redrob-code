@@ -7,6 +7,7 @@ import { FSUtil } from "../fs-util"
 import { Global } from "../global"
 import { makeGlobalNode } from "../effect/app-node"
 import { httpClient } from "../effect/app-node-platform"
+import { RunScope } from "../permission/run-scope"
 import { AbsolutePath } from "../schema"
 
 const skillConcurrency = 4
@@ -56,7 +57,15 @@ class IndexSkill extends Schema.Class<IndexSkill>("SkillDiscovery.IndexSkill")({
   name: Schema.String,
   version: Schema.optional(Schema.String),
   files: Schema.Array(Schema.String),
+  // The console's package entry (redrob skill/discovery.ts installs it); only its digest is read here.
+  package: Schema.optional(Schema.Unknown),
 }) {}
+
+const PackageDigest = Schema.Struct({ digest: Schema.String })
+const packageDigest = (skill: IndexSkill) => {
+  const decoded = Schema.decodeUnknownOption(PackageDigest)(skill.package)
+  return decoded._tag === "Some" ? decoded.value.digest : undefined
+}
 
 class Index extends Schema.Class<Index>("SkillDiscovery.Index")({
   skills: Schema.Array(IndexSkill),
@@ -161,6 +170,15 @@ const layer = Layer.effect(
           }),
           ({ skill, root, versionFile, files }) =>
             Effect.gen(function* () {
+              // A packaged skill whose verified install (the hand-off tree, `<cache>/skills/<name>` with its
+              // install record) carries the index's current digest is listed from there: no second per-file
+              // copy of the same bytes (PROGRAM-v6 H1 item 5). Anything else downloads as today.
+              const digest = packageDigest(skill)
+              if (digest !== undefined) {
+                const installed = path.resolve(global.cache, "skills", skill.name)
+                if (RunScope.installFiles(skill.name, installed, digest) !== undefined)
+                  return [AbsolutePath.make(installed)]
+              }
               const version = skill.version
               const current =
                 version === undefined

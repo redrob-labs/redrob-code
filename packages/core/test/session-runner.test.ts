@@ -17,6 +17,8 @@ import { LayerNodePlatform } from "@redrob-code/core/effect/app-node-platform"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
 import { EventV2 } from "@redrob-code/core/event"
 import { PermissionV2 } from "@redrob-code/core/permission"
+import { MobileProfile } from "@redrob-code/core/permission/mobile"
+import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { EventTable } from "@redrob-code/core/event/sql"
 import { Project } from "@redrob-code/core/project"
 import { ProjectTable } from "@redrob-code/core/project/sql"
@@ -194,13 +196,22 @@ const systemContext = Layer.effectDiscard(
   ),
 ).pipe(Layer.provideMerge(AppNodeBuilder.build(SystemContextRegistry.node)))
 const skillGuidance = Layer.mock(SkillGuidance.Service, {
-  load: (agent) =>
+  // With `only` (a run scope's skill), keeps just the `- <only>` line, as SkillGuidance.load filters its list.
+  load: (agent, only) =>
     Effect.succeed(
       skillBaselines.has(agent.id)
         ? SystemContext.make({
             key: SystemContext.Key.make("test/skill-guidance"),
             codec: Schema.toCodecJson(Schema.String),
-            load: Effect.succeed(skillBaselines.get(agent.id)!),
+            load: Effect.succeed(
+              only === undefined
+                ? skillBaselines.get(agent.id)!
+                : skillBaselines
+                    .get(agent.id)!
+                    .split("\n")
+                    .filter((line) => line === `- ${only}`)
+                    .join("\n"),
+            ),
             baseline: String,
             update: (_previous, current) => current,
             removed: () => "Skill guidance removed",
@@ -877,6 +888,39 @@ describe("SessionRunnerLLM", () => {
         ["Initial context\n\nBuild skills"],
       ])
       expect(systemTexts(requests[1]!)).toContainEqual(expect.stringContaining("Reviewer skills"))
+    }),
+  )
+
+  it.effect("lists only the run scope's skill on the first and every later turn (PROGRAM-v6 E1)", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* SessionV2.Service
+      skillBaselines.set(AgentV2.ID.make("build"), "- alpha\n- kbd\n- zeta")
+      RunScope.set({
+        sessionId: sessionID,
+        skill: "kbd",
+        version: "1.0.0",
+        digest: "c".repeat(64),
+        root: "/project/kbd",
+        entries: new Set(),
+        maxScriptRuns: 1,
+        files: new Map(),
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => MobileProfile.clearGrant(sessionID)))
+      yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "First" }), resume: false })
+
+      requests.length = 0
+      response = []
+      yield* session.resume(sessionID)
+      yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
+      yield* session.resume(sessionID)
+
+      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+        ["Initial context\n\n- kbd"],
+        ["Initial context\n\n- kbd"],
+      ])
+      // The second turn's prepare path sees the same one-entry list: no system update is sent.
+      expect(systemTexts(requests[1]!)).toEqual([])
     }),
   )
 
