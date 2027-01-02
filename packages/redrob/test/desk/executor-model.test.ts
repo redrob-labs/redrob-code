@@ -25,7 +25,7 @@ afterEach(async () => {
 })
 
 /** A verified install of `kbd` at a temp root: manifest (with `runModel` when given), digest file, version, record. */
-async function install(manifest: Record<string, unknown>): Promise<InstalledPackage> {
+async function install(manifest: Record<string, unknown>, skillMd = "# kbd"): Promise<InstalledPackage> {
   if (pkgRoot) await rm(pkgRoot, { recursive: true, force: true })
   pkgRoot = await mkdtemp(path.join(tmpdir(), "kbd-pkg-"))
   await mkdir(path.join(pkgRoot, "scripts"), { recursive: true })
@@ -33,7 +33,7 @@ async function install(manifest: Record<string, unknown>): Promise<InstalledPack
   await writeFile(path.join(pkgRoot, ".redrob-package.json"), bytes)
   await writeFile(path.join(pkgRoot, ".redrob-version"), "1.0.0")
   await writeFile(path.join(pkgRoot, ".redrob-digest"), `sha256:${DIGEST}`)
-  await writeFile(path.join(pkgRoot, "SKILL.md"), "# kbd")
+  await writeFile(path.join(pkgRoot, "SKILL.md"), skillMd)
   const record = RunScope.recordPath("kbd", DIGEST)
   await mkdir(path.dirname(record), { recursive: true })
   await writeFile(
@@ -52,10 +52,16 @@ async function install(manifest: Record<string, unknown>): Promise<InstalledPack
 
 async function createdWith(
   manifest: Record<string, unknown>,
-  options: { grantAccepted?: boolean; version?: string; models?: () => Promise<ModelPrices | undefined> } = {},
+  options: {
+    grantAccepted?: boolean
+    version?: string
+    models?: () => Promise<ModelPrices | undefined>
+    /** SKILL.md text in the install, as the index and the V2 per-file copy serve it. */
+    skillMd?: string
+  } = {},
 ) {
   await machine()
-  const pkg = await install(manifest)
+  const pkg = await install(manifest, options.skillMd)
   const answer = { ...claim, grantAccepted: options.grantAccepted ?? true, skill: { ...claim.skill, version: options.version ?? "1.0.0" } }
   const server = fakeChat(() => answer)
   const { daemon, session } = fakeDaemon(server.calls, async () => undefined)
@@ -90,6 +96,15 @@ describe("executor run model (PROGRAM-v6 M1)", () => {
     expect(
       (await createdWith({ runModel: "claude-sonnet-5" }, { models: async () => Promise.reject(new Error("down")) })).model,
     ).toBeUndefined()
+  })
+
+  test("an index entry that differs from the manifest is ignored; only the verified manifest names the model", async () => {
+    const indexed = (model: string) => `---\nname: kbd\nmetadata:\n  run_model: ${model}\n---\n# kbd`
+    expect((await createdWith({}, { skillMd: indexed("claude-sonnet-5") })).model).toBeUndefined()
+    await cleanup(root)
+    expect(
+      (await createdWith({ runModel: "claude-sonnet-5" }, { skillMd: indexed("claude-opus-5-5") })).model,
+    ).toEqual({ providerID: "redrob", id: "claude-sonnet-5" })
   })
 
   test("a card whose grant was not accepted, or whose version differs from the manifest, leaves the default", async () => {

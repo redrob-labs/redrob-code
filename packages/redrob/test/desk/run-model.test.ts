@@ -42,7 +42,17 @@ describe("chooseRunModel", () => {
     expect(chooseRunModel(DEFAULT, listing)).toBe(DEFAULT)
   })
 
-  test("cache rates are compared only when both models publish them; a missing rate is never zero", () => {
+  test("a default-only context tier is compared with the candidate's rates at that size", () => {
+    const cheapTier: ModelPrices = {
+      [DEFAULT]: { input: 5, output: 25, tiers: [tier(2, 10)] },
+      tierless: { input: 3, output: 15 },
+      "lower-tier": { input: 3, output: 15, tiers: [tier(2, 10)] },
+    }
+    expect(chooseRunModel("tierless", cheapTier)).toBe(DEFAULT)
+    expect(chooseRunModel("lower-tier", cheapTier)).toBe("lower-tier")
+  })
+
+  test("cache rates are ignored only when neither model publishes them; a missing rate is never zero", () => {
     const withCache: ModelPrices = {
       [DEFAULT]: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
       cheap: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
@@ -51,6 +61,10 @@ describe("chooseRunModel", () => {
     }
     expect(chooseRunModel("cheap", withCache)).toBe("cheap")
     expect(chooseRunModel("cache-pricier", withCache)).toBe(DEFAULT)
-    expect(chooseRunModel("no-cache-rates", withCache)).toBe("no-cache-rates")
+    expect(chooseRunModel("no-cache-rates", withCache)).toBe(DEFAULT)
+    expect(chooseRunModel("cheap", { ...withCache, [DEFAULT]: { input: 5, output: 25 } })).toBe(DEFAULT)
+    expect(chooseRunModel("no-cache-rates", { ...withCache, [DEFAULT]: { input: 5, output: 25 } })).toBe(
+      "no-cache-rates",
+    )
   })
 })

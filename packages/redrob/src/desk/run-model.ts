@@ -10,7 +10,7 @@ import { CONSOLE_MODEL_ID } from "@redrob-code/core/plugin/provider/redrob-const
 export type Rates = {
   readonly input: number
   readonly output: number
-  /** Cache rates, compared only when both models publish them (the listing has none today). */
+  /** Cache rates, ignored only when neither model publishes them (the listing has none today). */
   readonly cache_read?: number | undefined
   readonly cache_write?: number | undefined
 }
@@ -28,16 +28,20 @@ const priced = (value: number | undefined): value is number => typeof value === 
 const within = (candidate: number | undefined, reference: number | undefined) =>
   priced(candidate) && priced(reference) && candidate <= reference
 
-/** Input and output must both be priced and within; a cache rate is compared only when both sides publish it. */
+/** Input and output must both be priced and within; a cache rate either side publishes must be priced and within. */
 const cheaper = (candidate: Rates, reference: Rates) =>
   within(candidate.input, reference.input) &&
   within(candidate.output, reference.output) &&
-  (candidate.cache_read === undefined ||
-    reference.cache_read === undefined ||
+  ((candidate.cache_read === undefined && reference.cache_read === undefined) ||
     within(candidate.cache_read, reference.cache_read)) &&
-  (candidate.cache_write === undefined ||
-    reference.cache_write === undefined ||
+  ((candidate.cache_write === undefined && reference.cache_write === undefined) ||
     within(candidate.cache_write, reference.cache_write))
+
+/** The rates for `size` tokens of context: the largest context tier below it, else the base rates. */
+const at = (model: ModelPrice, size: number): Rates =>
+  model.tiers
+    ?.filter((row) => row.tier.type === "context" && size > row.tier.size)
+    .sort((a, b) => b.tier.size - a.tier.size)[0] ?? model
 
 /**
  * PURE. The model id to create the run's session with. `candidate` is the manifest's `runModel` (undefined when the
@@ -57,6 +61,9 @@ export function chooseRunModel(
     const other = reference.tiers?.find((row) => row.tier.type === tier.tier.type && row.tier.size === tier.tier.size)
     if (!cheaper(tier, other ?? reference)) return fallback
   }
+  // Past every context boundary of either model, the rates that apply there (as session.ts bills) are compared.
+  for (const { tier } of [...(model.tiers ?? []), ...(reference.tiers ?? [])])
+    if (tier.type === "context" && !cheaper(at(model, tier.size + 1), at(reference, tier.size + 1))) return fallback
   return candidate
 }
 

@@ -211,7 +211,7 @@ export const RUNNER_SHARE_FILE = ".run/share.json"
  */
 export const RUNNER_REPLY_FILE = "reply.md"
 
-/** Finish reason when the offered package is not installed after one index refresh (PROGRAM-v5 C3). */
+/** Finish reason when the card's package is not installed after one digest-bound install (PROGRAM-v6 H1). */
 export const PACKAGE_UNAVAILABLE = "package_unavailable"
 export const PACKAGE_UNAVAILABLE_TEXT = "This skill changed before it could run. Run it again from Chat."
 /** Finish reason when a run of the same skill with another digest is still going here (PROGRAM-v6 H1). */

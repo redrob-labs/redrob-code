@@ -10,15 +10,19 @@ import { cleanup, fakeChat, fakeDaemon, runner, wakeAndSettle } from "./executor
 let root = ""
 afterEach(() => cleanup(root))
 
-/** The runner's end files in `folder`: state, reply.md (unless null) and share.json (raw text when a string). */
+/**
+ * The runner's end files in `folder`: state, reply.md (unless null) and share.json (unless undefined; raw text when
+ * a string).
+ */
 async function runnerFiles(folder: string, stage: string, reply: string | null, share: unknown) {
   await mkdir(path.join(folder, ".run"), { recursive: true })
   await writeFile(path.join(folder, ".run", "state.json"), JSON.stringify({ stage, counts: { pages: 5 } }))
   if (reply !== null) await writeFile(path.join(folder, "reply.md"), reply)
-  await writeFile(
-    path.join(folder, ".run", "share.json"),
-    typeof share === "string" ? share : JSON.stringify(share),
-  )
+  if (share !== undefined)
+    await writeFile(
+      path.join(folder, ".run", "share.json"),
+      typeof share === "string" ? share : JSON.stringify(share),
+    )
 }
 
 const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -99,6 +103,56 @@ describe("executor stop at finish (PROGRAM-v6 E3)", () => {
       text: "done",
       omitted: [{ name: "share.json", reason: "unreadable" }],
     })
+  })
+
+  test("a missing share.json does not interrupt; the idle session ends the run as today", async () => {
+    await machine()
+    const server = fakeChat()
+    const { daemon, session } = fakeDaemon(server.calls, async (folder) => {
+      await runnerFiles(folder, "finish", "done", undefined)
+      await settle(30)
+    })
+    const made = await runner(server.chat, daemon)
+    root = made.root
+    await wakeAndSettle(made.r)
+    expect(session.interrupts).toBe(0)
+    expect(server.finishes[0]).toMatchObject({
+      status: "done",
+      text: "done",
+      omitted: [{ name: "share.json", reason: "unreadable" }],
+    })
+  })
+
+  test("a cancel that arrives while the finish interrupt is in flight wins over the staged reply", async () => {
+    await machine()
+    const server = fakeChat()
+    let cancel = false
+    server.chat.executorProgress = async (auth, body) => {
+      server.calls.push(`beat ${body.stage}`)
+      return { status: "running" as const, version: auth.version + 1, cancelRequested: cancel, leaseUntil: null }
+    }
+    const { daemon, session } = fakeDaemon(
+      server.calls,
+      async (folder) => {
+        await writeFile(path.join(folder, "out.docx"), "PK-bytes")
+        await runnerFiles(folder, "finish", "문서를 만들었어요.", ["out.docx"])
+      },
+      { hold: true },
+    )
+    const raw = daemon.raw
+    daemon.raw = (async (...args: Parameters<typeof raw>) => {
+      // The user cancels while the first interrupt is being sent; a timer beat sees it before the interrupt answers.
+      if (args[1].endsWith("/interrupt") && session.interrupts === 0) {
+        cancel = true
+        await settle(150)
+      }
+      return raw(...args)
+    }) as typeof daemon.raw
+    const made = await runner(server.chat, daemon, { beatMs: 20 })
+    root = made.root
+    await wakeAndSettle(made.r)
+    expect(server.finishes).toEqual([{ completionVersion: 1, status: "cancelled" }])
+    expect(server.uploads).toEqual([])
   })
 
   test("a stage before the end does not interrupt", async () => {

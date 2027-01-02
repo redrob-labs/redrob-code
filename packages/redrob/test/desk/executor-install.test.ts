@@ -96,6 +96,41 @@ describe("executor install at wake (PROGRAM-v6 H1)", () => {
     expect(installs).toBe(1)
   })
 
+  test("a newer digest while the old run's claim is still in flight fails at once; nothing is installed", async () => {
+    await machine()
+    const server = fakeChat((id) => (id === RUN2 ? { ...claim, id, packageDigest: OTHER } : claim))
+    let reached!: () => void
+    const claiming = new Promise<void>((resolve) => (reached = resolve))
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => (answer = resolve))
+    const executorClaim = server.chat.executorClaim
+    server.chat.executorClaim = async (id, body) => {
+      if (id === RUN) {
+        reached()
+        await answered
+      }
+      return executorClaim(id, body)
+    }
+    const { daemon, session } = fakeDaemon(server.calls, async () => undefined)
+    let installs = 0
+    const made = await runner(server.chat, daemon, { install: async () => void installs++ })
+    root = made.root
+    const first = made.r.wake({ v: 1, runId: RUN, nonce: "n".repeat(43), skill: "kbd", digest: DIGEST })
+    await claiming
+    // The newer version arrives before the old run's claim has answered.
+    await made.r.wake({ v: 1, runId: RUN2, nonce: "m".repeat(43), skill: "kbd", digest: OTHER })
+    expect(installs).toBe(0)
+    expect(server.finishes).toEqual([
+      { completionVersion: 1, status: "failed", error: PREVIOUS_VERSION_RUNNING_TEXT },
+    ])
+    answer()
+    await first
+    await Promise.all([...made.r.running])
+    expect(server.finishes[1]).toMatchObject({ status: "done" })
+    expect(session.prompts).toHaveLength(1)
+    expect(installs).toBe(0)
+  })
+
   test("a second wake of the same digest while a run is active is not refused", async () => {
     await machine()
     const server = fakeChat((id) => ({ ...claim, id }))
