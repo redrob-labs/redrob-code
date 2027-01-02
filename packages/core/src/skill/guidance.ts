@@ -18,13 +18,13 @@ export const DESCRIPTION_CAP = 200
 
 /**
  * PURE. One line's worth of a description: whitespace collapsed, cut at the last word boundary at or before the
- * cap (a hard cut when the first word is longer than the cap).
+ * cap (a hard cut when the first word is longer than the cap, never inside a surrogate pair).
  */
 export function compact(description: string, cap: number = DESCRIPTION_CAP): string {
   const flat = description.replace(/\s+/g, " ").trim()
   if (flat.length <= cap) return flat
   const boundary = flat.lastIndexOf(" ", cap)
-  return (boundary > 0 ? flat.slice(0, boundary) : flat.slice(0, cap)).trimEnd()
+  return (boundary > 0 ? flat.slice(0, boundary) : flat.slice(0, cap).replace(/[\uD800-\uDBFF]$/, "")).trimEnd()
 }
 
 /** PURE. The skill list as the prompt carries it: one line per skill, in the given order. */

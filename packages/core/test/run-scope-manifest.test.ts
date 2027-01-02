@@ -62,11 +62,19 @@ describe("RunScope.manifest", () => {
   test("an absent or malformed runModel reads as none; the manifest is still usable", async () => {
     expect(RunScope.manifest("kbd", await install({}), DIGEST)?.runModel).toBeUndefined()
     await tmp?.[Symbol.asyncDispose]()
-    for (const bad of ["Claude Sonnet", "-sonnet", "a", 5, "x".repeat(70), "sonnet/5"]) {
+    for (const bad of ["Claude Sonnet", "-sonnet", "", 5, "x".repeat(62), "x".repeat(70), "sonnet/5"]) {
       const root = await install({ runModel: bad })
       const found = RunScope.manifest("kbd", root, DIGEST)
       expect(found).toBeDefined()
       expect(found?.runModel).toBeUndefined()
+      await tmp?.[Symbol.asyncDispose]()
+    }
+    tmp = undefined
+  })
+
+  test("runModel follows the Console model-id rule: 1 to 61 characters", async () => {
+    for (const good of ["a", "x".repeat(61)]) {
+      expect(RunScope.manifest("kbd", await install({ runModel: good }), DIGEST)?.runModel).toBe(good)
       await tmp?.[Symbol.asyncDispose]()
     }
     tmp = undefined

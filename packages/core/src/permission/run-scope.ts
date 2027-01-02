@@ -107,7 +107,7 @@ export function installFiles(skill: string, root: string, digest: string): Map<s
 }
 
 /** A Console model id as `metadata.run_model` may name it (PROGRAM-v6 M1). */
-export const RUN_MODEL = /^[a-z0-9][a-z0-9.-]{1,63}$/
+export const RUN_MODEL = /^[a-z0-9][a-z0-9.-]{0,60}$/
 
 /** The verified package manifest of an install, with the install-time entries it was checked against. */
 export type Manifest = {

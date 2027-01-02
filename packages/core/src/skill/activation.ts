@@ -85,7 +85,7 @@ const load = Effect.fnUntraced(function* (fs: FSUtil.Interface, skill: SkillV2.I
 
 /**
  * The skill as installed at `root` (its SKILL.md text and location), keeping the listed entry's other fields;
- * the listed entry itself when the root has no readable SKILL.md.
+ * none when the root has no readable SKILL.md, so a scoped run never loads another tree's copy.
  */
 const atRoot = Effect.fnUntraced(function* (
   fs: FSUtil.Interface,
@@ -96,7 +96,7 @@ const atRoot = Effect.fnUntraced(function* (
   const location = path.join(root, "SKILL.md")
   const text = yield* fs.readFileStringSafe(location).pipe(Effect.orElseSucceed(() => undefined))
   const markdown = text === undefined ? undefined : ConfigMarkdown.parseOption(text)
-  if (!markdown) return listed
+  if (!markdown) return undefined
   const description = (markdown.data as { description?: unknown } | undefined)?.description
   return {
     ...listed,

@@ -152,6 +152,25 @@ describe("SkillActivation.preload with a run scope", () => {
               true,
             )
             expect((synthetic()[1]!.data as { text: string }).text).toContain("# newer")
+
+            // A scope whose root has no readable SKILL.md loads nothing, never the listed copy from another tree.
+            MobileProfile.clearGrant(sessionID)
+            RunScope.set({
+              sessionId: sessionID,
+              skill: "kbd",
+              version: "1.0.0",
+              digest: DIGEST,
+              root: scopeRoot,
+              entries: new Set(["scripts/run.py"]),
+              maxScriptRuns: 10,
+              files: new Map(),
+            })
+            yield* Effect.promise(() => fs.rm(path.join(scopeRoot, "SKILL.md")))
+            expect(yield* Effect.promise(() => SkillActivation.preloadAt(tmp.path, { sessionID, name: "kbd" }))).toBe(
+              false,
+            )
+            expect(synthetic()).toHaveLength(2)
+            expect(MobileProfile.skillState(sessionID).loaded.has("kbd")).toBe(false)
             MobileProfile.clearGrant(sessionID)
           }).pipe(Effect.provide(graph))
         }),

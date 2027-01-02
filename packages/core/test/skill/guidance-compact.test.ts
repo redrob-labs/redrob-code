@@ -47,6 +47,12 @@ describe("compact", () => {
   test("a first word longer than the cap is cut hard at the cap", () => {
     expect(compact("x".repeat(250))).toBe("x".repeat(200))
   })
+
+  test("a hard cut never splits a surrogate pair", () => {
+    const cut = compact(`${"x".repeat(199)}😀tail`)
+    expect(cut).toBe("x".repeat(199))
+    expect(cut.isWellFormed()).toBe(true)
+  })
 })
 
 describe("render", () => {
