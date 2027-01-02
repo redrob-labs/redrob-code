@@ -13,22 +13,28 @@ const Summary = Schema.Struct({
 })
 type Summary = typeof Summary.Type
 
-const render = (skills: ReadonlyArray<Summary>) =>
+/** Characters of a description the list keeps (PROGRAM-v6 E4); the skill tool still returns the full text. */
+export const DESCRIPTION_CAP = 200
+
+/**
+ * PURE. One line's worth of a description: whitespace collapsed, cut at the last word boundary at or before the
+ * cap (a hard cut when the first word is longer than the cap).
+ */
+export function compact(description: string, cap: number = DESCRIPTION_CAP): string {
+  const flat = description.replace(/\s+/g, " ").trim()
+  if (flat.length <= cap) return flat
+  const boundary = flat.lastIndexOf(" ", cap)
+  return (boundary > 0 ? flat.slice(0, boundary) : flat.slice(0, cap)).trimEnd()
+}
+
+/** PURE. The skill list as the prompt carries it: one line per skill, in the given order. */
+export const render = (skills: ReadonlyArray<Summary>) =>
   [
     "Skills provide specialized instructions and workflows for specific tasks.",
     "Use the skill tool to load a skill when a task matches its description.",
     ...(skills.length === 0
       ? ["No skills are currently available."]
-      : [
-          "<available_skills>",
-          ...skills.flatMap((skill) => [
-            "  <skill>",
-            `    <name>${skill.name}</name>`,
-            `    <description>${skill.description}</description>`,
-            "  </skill>",
-          ]),
-          "</available_skills>",
-        ]),
+      : ["Available skills:", ...skills.map((skill) => `- ${skill.name}: ${compact(skill.description)}`)]),
   ].join("\n")
 
 export interface Interface {
