@@ -8,6 +8,7 @@ import { FSUtil } from "@redrob-code/core/fs-util"
 import { Global } from "@redrob-code/core/global"
 import { RunScope } from "@redrob-code/core/permission/run-scope"
 import { httpClient } from "@redrob-code/core/effect/app-node-platform"
+import { CONSOLE_SKILLS_URL } from "@redrob-code/core/plugin/provider/redrob-constants"
 import { Discovery } from "../../src/skill/discovery"
 import { installedPackage } from "../../src/desk/executor"
 import { testEffect } from "../lib/effect"
@@ -28,11 +29,13 @@ const bare = (digest: string) => digest.replace(/^sha256:/, "")
 let index: unknown = {}
 let archives = new Map<string, Uint8Array>()
 let downloads: string[] = []
+let requests: string[] = []
 /** Archive paths the client answers 500 for. */
 let broken = new Set<string>()
 
 const client = HttpClient.make((request) =>
   Effect.sync(() => {
+    requests.push(request.url)
     const pathname = new URL(request.url).pathname
     if (pathname.endsWith("/index.json"))
       return HttpClientResponse.fromWeb(request, Response.json(index))
@@ -64,6 +67,7 @@ beforeEach(async () => {
   await rm(cacheDir, { recursive: true, force: true })
   await rm(path.join(Global.Path.data, "skill-installs"), { recursive: true, force: true })
   downloads = []
+  requests = []
   broken = new Set()
   archives = new Map([
     ["/lib/kbd-1.0.0.zip", v1.zip],
@@ -93,6 +97,7 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
       yield* discovery.installOne("kbd", bare(v1.digest))
+      expect(requests[0]).toBe(new URL("index.json", CONSOLE_SKILLS_URL).href)
       const installed = yield* Effect.promise(() => installedPackage("kbd", cacheDir))
       expect(installed).toMatchObject({ digest: bare(v1.digest), version: "1.0.0" })
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
@@ -120,11 +125,20 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
     }),
   )
 
-  it.live("sha256:-prefixed and upper-case digests name the same archive", () =>
+  it.live("an upper-case index digest matches a prefixed run-card digest", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
       index = { skills: [entry("1.0.0", v1, bare(v1.digest).toUpperCase())] }
       yield* discovery.installOne("kbd", `sha256:${bare(v1.digest)}`)
+      expect((yield* Effect.promise(() => installedPackage("kbd", cacheDir)))?.digest).toBe(bare(v1.digest))
+      expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
+    }),
+  )
+
+  it.live("an upper-case prefixed run-card digest matches the index", () =>
+    Effect.gen(function* () {
+      const discovery = yield* Discovery.Service
+      yield* discovery.installOne("kbd", v1.digest.toUpperCase())
       expect((yield* Effect.promise(() => installedPackage("kbd", cacheDir)))?.digest).toBe(bare(v1.digest))
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
     }),

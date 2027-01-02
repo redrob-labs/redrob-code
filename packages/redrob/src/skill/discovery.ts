@@ -202,21 +202,21 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
       root: string,
       index: string,
     ) {
-      const packageDigest = bareDigest(pkg.digest) ?? pkg.digest
+      const wanted = bareDigest(pkg.digest)
+      if (wanted === undefined)
+        return yield* Effect.logWarning("skill package has malformed digest", { skill: skill.name })
       const current = yield* fs
         .readFileStringSafe(path.join(root, ".redrob-version"))
         .pipe(Effect.orElseSucceed(() => undefined))
       const digest = yield* fs
         .readFileStringSafe(path.join(root, ".redrob-digest"))
         .pipe(Effect.orElseSucceed(() => undefined))
-      const wanted = bareDigest(packageDigest)
       if (
         current === version &&
-        wanted !== undefined &&
         digest !== undefined &&
         bareDigest(digest) === wanted &&
         (yield* fs.existsSafe(path.join(root, "SKILL.md"))) &&
-        (yield* fs.existsSafe(RunScope.recordPath(skill.name, packageDigest)))
+        (yield* fs.existsSafe(RunScope.recordPath(skill.name, wanted)))
       )
         return
 
@@ -224,7 +224,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
       yield* Effect.gen(function* () {
         const bytes = yield* fetchBytes(yield* attempt(() => resolve(pkg.url, index)), Package.LIMITS.archiveBytes)
         const verified = yield* Effect.tryPromise({
-          try: () => Package.verifyPackage(bytes, { name: skill.name, version, digest: packageDigest, bytes: pkg.bytes }),
+          try: () => Package.verifyPackage(bytes, { name: skill.name, version, digest: wanted, bytes: pkg.bytes }),
           catch: (error) => error,
         })
         const cert =
@@ -234,7 +234,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
         yield* fs.makeDirectory(staging)
         for (const [name, data] of verified.files) yield* fs.writeWithDirs(path.join(staging, name), data)
         yield* fs.writeFileString(path.join(staging, ".redrob-version"), version)
-        yield* fs.writeFileString(path.join(staging, ".redrob-digest"), packageDigest)
+        yield* fs.writeFileString(path.join(staging, ".redrob-digest"), wanted)
         if (cert !== undefined) yield* fs.writeFileString(path.join(staging, ".redrob-cert.json"), cert)
         // Install record (SPEC-P1-P5 v4, section 6.5): hashes of the installed bytes of the generated files,
         // so a hand-off run scope can tell when any of them changed after install (permission/run-scope.ts).
@@ -245,8 +245,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
           if (bytes !== undefined) record[name] = RunScope.sha256(bytes)
         }
         yield* fs.writeWithDirs(
-          RunScope.recordPath(skill.name, packageDigest),
-          JSON.stringify({ schema: 1, digest: packageDigest, files: record }),
+          RunScope.recordPath(skill.name, wanted),
+          JSON.stringify({ schema: 1, digest: wanted, files: record }),
         )
         yield* activate(fs, root, staging, true)
       }).pipe(
@@ -298,8 +298,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
     const installOne = Effect.fn("Discovery.installOne")(function* (name: string, digest: string) {
       const wanted = bareDigest(digest)
       if (wanted === undefined) return yield* Effect.logWarning("skill install refused: malformed digest", { name })
-      const base = CONSOLE_SKILLS_URL.endsWith("/") ? CONSOLE_SKILLS_URL : `${CONSOLE_SKILLS_URL}/`
-      const index = new URL("index.json", base).href
+      const index = new URL("index.json", CONSOLE_SKILLS_URL).href
       yield* installs.withLock(name)(
         Effect.gen(function* () {
           const data = yield* fetchIndex(index)

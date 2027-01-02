@@ -54,6 +54,27 @@ describe("SkillGuidance.load with a skill filter", () => {
     }).pipe(Effect.provide(layer)),
   )
 
+  it.effect("a filtered run whose listed skill disappears does not forbid that skill", () => {
+    let listed = catalogue
+    const droppingLayer = AppNodeBuilder.build(SkillGuidance.node, [
+      [SkillV2.node, Layer.mock(SkillV2.Service, { list: () => Effect.succeed(listed) })],
+    ])
+    return Effect.gen(function* () {
+      const guidance = yield* SkillGuidance.Service
+      const initialized = yield* guidance
+        .load({ id: agent.id, info: agent }, "kbd")
+        .pipe(Effect.flatMap(SystemContext.initialize))
+      listed = []
+      const reconciled = yield* guidance
+        .load({ id: agent.id, info: agent }, "kbd")
+        .pipe(Effect.flatMap((context) => SystemContext.reconcile(context, initialized.snapshot)))
+      expect(reconciled).toMatchObject({
+        _tag: "Updated",
+        text: "Skill guidance is no longer available.",
+      })
+    }).pipe(Effect.provide(droppingLayer))
+  })
+
   it.effect("a filtered run whose skill moved out of the index emits no contradictory catalogue guidance", () =>
     Effect.gen(function* () {
       expect(yield* baseline("missing")).toBe("")

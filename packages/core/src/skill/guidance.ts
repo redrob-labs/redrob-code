@@ -75,7 +75,10 @@ const layer = Layer.effect(
               "The available skills have changed. This list supersedes the previous available skills list.",
               render(current),
             ].join("\n"),
-          removed: () => "Skill guidance is no longer available. Do not use any previously listed skill.",
+          removed: () =>
+            only === undefined
+              ? "Skill guidance is no longer available. Do not use any previously listed skill."
+              : "Skill guidance is no longer available.",
         })
       }),
     })

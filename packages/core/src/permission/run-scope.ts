@@ -26,7 +26,7 @@ export const INSTALL_ENTRIES: readonly string[] = [".redrob-package.json", ".red
  */
 export const recordPath = (skill: string, digest: string) =>
   path.join(Global.Path.data, "skill-installs", skill, `${bare(digest)}.json`)
-/** The installed archive digest (`sha256:<hex>`), written by the install; in the scope with its hash when set. */
+/** The installed archive digest (bare lower-case hex), written by the install; in the scope with its hash when set. */
 export const DIGEST_FILE = ".redrob-digest"
 const MANIFEST = ".redrob-package.json"
 

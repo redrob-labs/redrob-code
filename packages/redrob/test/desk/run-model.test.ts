@@ -12,7 +12,11 @@ const listing: ModelPrices = {
   "free-ish": { input: 0, output: 15 },
   "pricier-tier": { input: 3, output: 15, tiers: [tier(12, 22.5)] },
   "odd-tier": { input: 3, output: 15, tiers: [{ input: 4, output: 20, tier: { type: "context", size: 400_000 } }] },
-  "odd-tier-pricier": { input: 3, output: 15, tiers: [{ input: 6, output: 20, tier: { type: "context", size: 400_000 } }] },
+  "candidate-only-tier-above-base": {
+    input: 3,
+    output: 15,
+    tiers: [{ input: 6, output: 20, tier: { type: "context", size: 400_000 } }],
+  },
 }
 
 describe("chooseRunModel", () => {
@@ -25,7 +29,7 @@ describe("chooseRunModel", () => {
   })
 
   test("a model billed below the default at every context size is accepted", () => {
-    expect(chooseRunModel("odd-tier-pricier", listing)).toBe("odd-tier-pricier")
+    expect(chooseRunModel("candidate-only-tier-above-base", listing)).toBe("candidate-only-tier-above-base")
   })
 
   test("an unavailable listing, or a default without prices, falls back", () => {
@@ -38,7 +42,7 @@ describe("chooseRunModel", () => {
 
   test("a listed model at or below the default on every rate is accepted", () => {
     expect(chooseRunModel("claude-sonnet-5", listing)).toBe("claude-sonnet-5")
-    // A tier the default does not price is held to the default's base rates.
+    // A tier the default does not list is compared with the default's rate at that context size.
     expect(chooseRunModel("odd-tier", listing)).toBe("odd-tier")
     // Equal prices pass; the default itself passes.
     expect(chooseRunModel("same", { ...listing, same: { input: 5, output: 25 } })).toBe("same")
