@@ -26,7 +26,7 @@ export const INSTALL_ENTRIES: readonly string[] = [".redrob-package.json", ".red
  */
 export const recordPath = (skill: string, digest: string) =>
   path.join(Global.Path.data, "skill-installs", skill, `${bare(digest)}.json`)
-/** The installed archive digest (`sha256:<hex>`), written by the install; in the scope with its hash when set. */
+/** The installed archive digest (bare lower-case hex), written by the install; in the scope with its hash when set. */
 export const DIGEST_FILE = ".redrob-digest"
 const MANIFEST = ".redrob-package.json"
 
@@ -106,6 +106,59 @@ export function installFiles(skill: string, root: string, digest: string): Map<s
   }
 }
 
+/** A Console model id as `metadata.run_model` may name it (PROGRAM-v6 M1). */
+export const RUN_MODEL = /^[a-z0-9][a-z0-9.-]{0,60}$/
+
+/** The verified package manifest of an install, with the install-time entries it was checked against. */
+export type Manifest = {
+  readonly name: string
+  readonly version: string
+  readonly files: ReadonlyArray<{ readonly path: string; readonly sha256: string }>
+  readonly shell?: Shell
+  /** The packer's copy of `metadata.run_model`; absent when the skill sets none or the value is malformed. */
+  readonly runModel?: string
+  /** The install record's entries (hash by package-relative key), the manifest's own hash among them. */
+  readonly install: ReadonlyMap<string, string>
+}
+
+/**
+ * The manifest at `root` once the install record fits `digest` and the manifest's bytes hash as that record says.
+ * Undefined when either check fails or the manifest is not one this engine understands (`shell` value, file rows).
+ */
+export function manifest(skill: string, root: string, digest: string): Manifest | undefined {
+  const install = installFiles(skill, root, digest)
+  const raw = read(path.join(root, MANIFEST))
+  if (install === undefined || raw === undefined || sha256(raw) !== install.get(key(MANIFEST))) return
+  try {
+    const parsed = JSON.parse(raw.toString("utf8")) as {
+      name?: unknown
+      version?: unknown
+      files?: unknown
+      shell?: unknown
+      runModel?: unknown
+    }
+    if (typeof parsed.name !== "string" || typeof parsed.version !== "string" || !Array.isArray(parsed.files)) return
+    // Another `shell` value is a manifest this engine does not understand: no scope, so every script asks.
+    if (parsed.shell !== undefined && parsed.shell !== "none" && parsed.shell !== "allowed") return
+    const files: Array<{ path: string; sha256: string }> = []
+    for (const row of parsed.files as Array<{ path?: unknown; sha256?: unknown }>) {
+      if (typeof row?.path !== "string" || typeof row.sha256 !== "string") return
+      files.push({ path: row.path, sha256: bare(row.sha256) })
+    }
+    const runModel = typeof parsed.runModel === "string" && RUN_MODEL.test(parsed.runModel) ? parsed.runModel : undefined
+    return {
+      name: parsed.name,
+      version: parsed.version,
+      files,
+      ...(parsed.shell ? { shell: parsed.shell } : {}),
+      ...(runModel ? { runModel } : {}),
+      install,
+    }
+  } catch {
+    return
+  }
+}
+
 /**
  * The scope for an installed package: the manifest files with their hashes, plus the install entries.
  * Undefined when the manifest or install record does not fit `digest`; `check` later refuses a non-canonical root.
@@ -119,37 +172,20 @@ export function fromPackage(input: {
   readonly entries: Iterable<string>
   readonly maxScriptRuns: number
 }): Scope | undefined {
-  const install = installFiles(input.skill, input.root, input.digest)
-  const raw = read(path.join(input.root, MANIFEST))
-  if (install === undefined || raw === undefined || sha256(raw) !== install.get(key(MANIFEST))) return
-  try {
-    const manifest = JSON.parse(raw.toString("utf8")) as {
-      name?: unknown
-      version?: unknown
-      files?: unknown
-      shell?: unknown
-    }
-    if (manifest.name !== input.skill || manifest.version !== input.version || !Array.isArray(manifest.files)) return
-    // Another `shell` value is a manifest this engine does not understand: no scope, so every script asks.
-    if (manifest.shell !== undefined && manifest.shell !== "none" && manifest.shell !== "allowed") return
-    const files = new Map(install)
-    for (const row of manifest.files as Array<{ path?: unknown; sha256?: unknown }>) {
-      if (typeof row?.path !== "string" || typeof row.sha256 !== "string") return
-      files.set(key(row.path), bare(row.sha256))
-    }
-    return {
-      sessionId: input.sessionId,
-      skill: input.skill,
-      version: input.version,
-      digest: bare(input.digest),
-      root: input.root,
-      entries: new Set([...input.entries].map((entry) => key(entry))),
-      maxScriptRuns: input.maxScriptRuns,
-      files,
-      ...(manifest.shell ? { shell: manifest.shell } : {}),
-    }
-  } catch {
-    return
+  const found = manifest(input.skill, input.root, input.digest)
+  if (found === undefined || found.name !== input.skill || found.version !== input.version) return
+  const files = new Map(found.install)
+  for (const row of found.files) files.set(key(row.path), row.sha256)
+  return {
+    sessionId: input.sessionId,
+    skill: input.skill,
+    version: input.version,
+    digest: bare(input.digest),
+    root: input.root,
+    entries: new Set([...input.entries].map((entry) => key(entry))),
+    maxScriptRuns: input.maxScriptRuns,
+    files,
+    ...(found.shell ? { shell: found.shell } : {}),
   }
 }
 
