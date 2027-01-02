@@ -50,8 +50,12 @@ describe("SkillGuidance", () => {
         [
           "Skills provide specialized instructions and workflows for specific tasks.",
           "Use the skill tool to load a skill when a task matches its description.",
-          "Available skills:",
-          "- effect: Build applications with Effect",
+          "<available_skills>",
+          "  <skill>",
+          "    <name>effect</name>",
+          "    <description>Build applications with Effect</description>",
+          "  </skill>",
+          "</available_skills>",
         ].join("\n"),
       )
 
@@ -114,7 +118,7 @@ describe("SkillGuidance", () => {
       const guidance = yield* SkillGuidance.Service
       expect(
         (yield* guidance.load({ id: agent.id, info: agent }).pipe(Effect.flatMap(SystemContext.initialize))).baseline,
-      ).toContain("- effect: Build applications with Effect")
+      ).toContain("<name>effect</name>")
     }).pipe(Effect.provide(layer(() => [effect])))
   })
 
