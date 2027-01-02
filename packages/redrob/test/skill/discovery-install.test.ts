@@ -1,11 +1,13 @@
-import { afterAll, beforeAll, beforeEach, describe, expect } from "bun:test"
+import { afterAll, beforeEach, describe, expect } from "bun:test"
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
+import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { LayerNode } from "@redrob-code/core/effect/layer-node"
 import { FSUtil } from "@redrob-code/core/fs-util"
 import { Global } from "@redrob-code/core/global"
 import { RunScope } from "@redrob-code/core/permission/run-scope"
+import { httpClient } from "@redrob-code/core/effect/app-node-platform"
 import { Discovery } from "../../src/skill/discovery"
 import { installedPackage } from "../../src/desk/executor"
 import { testEffect } from "../lib/effect"
@@ -17,42 +19,44 @@ import { makePackage } from "./package-zip"
  */
 
 const cacheDir = path.join(Global.Path.cache, "skills")
-const it = testEffect(LayerNode.compile(LayerNode.group([Discovery.node, FSUtil.node])))
 
 const v1 = makePackage("kbd", "1.0.0", { "SKILL.md": "# kbd v1", "scripts/run.py": "print(1)" })
 const v2 = makePackage("kbd", "1.1.0", { "SKILL.md": "# kbd v2", "scripts/run.py": "print(2)" })
 const bare = (digest: string) => digest.replace(/^sha256:/, "")
 
-let server: ReturnType<typeof Bun.serve>
-let source = ""
 /** What the index says right now; tests change it. */
 let index: unknown = {}
 let archives = new Map<string, Uint8Array>()
 let downloads: string[] = []
-/** Archive paths the server answers 500 for. */
+/** Archive paths the client answers 500 for. */
 let broken = new Set<string>()
 
-beforeAll(() => {
-  server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      const url = new URL(request.url)
-      if (url.pathname === "/lib/index.json") return Response.json(index)
-      const archive = archives.get(url.pathname)
-      if (archive) {
-        downloads.push(url.pathname)
-        if (broken.has(url.pathname)) return new Response("down", { status: 500 })
-        return new Response(Buffer.from(archive), { headers: { "content-type": "application/zip" } })
-      }
-      return new Response("Not Found", { status: 404 })
-    },
-  })
-  source = `http://127.0.0.1:${server.port}/lib/`
-})
+const client = HttpClient.make((request) =>
+  Effect.sync(() => {
+    const pathname = new URL(request.url).pathname
+    if (pathname.endsWith("/index.json"))
+      return HttpClientResponse.fromWeb(request, Response.json(index))
+    const archivePath = `/lib/${pathname.split("/").at(-1)}`
+    const archive = archives.get(archivePath)
+    if (archive) {
+      downloads.push(archivePath)
+      return HttpClientResponse.fromWeb(
+        request,
+        broken.has(archivePath)
+          ? new Response("down", { status: 500 })
+          : new Response(Buffer.from(archive), { headers: { "content-type": "application/zip" } }),
+      )
+    }
+    return HttpClientResponse.fromWeb(request, new Response("Not Found", { status: 404 }))
+  }),
+)
+const it = testEffect(
+  LayerNode.compile(LayerNode.group([Discovery.node, FSUtil.node]), [
+    [httpClient, Layer.succeed(HttpClient.HttpClient, client)],
+  ]),
+)
 
 afterAll(async () => {
-  void server?.stop()
   await rm(cacheDir, { recursive: true, force: true })
 })
 
@@ -88,7 +92,7 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
   it.live("a clean cache gets the run's package, its install record and nothing per file", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       const installed = yield* Effect.promise(() => installedPackage("kbd", cacheDir))
       expect(installed).toMatchObject({ digest: bare(v1.digest), version: "1.0.0" })
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
@@ -110,8 +114,8 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
   it.live("a matching install downloads nothing", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
+      yield* discovery.installOne("kbd", bare(v1.digest))
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
     }),
   )
@@ -119,10 +123,9 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
   it.live("sha256:-prefixed and upper-case digests name the same archive", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
-      yield* discovery.installOne("kbd", v1.digest.toUpperCase(), source)
-      expect((yield* Effect.promise(() => installedPackage("kbd", cacheDir)))?.digest).toBe(bare(v1.digest))
       index = { skills: [entry("1.0.0", v1, bare(v1.digest).toUpperCase())] }
-      yield* discovery.installOne("kbd", `sha256:${bare(v1.digest)}`, source)
+      yield* discovery.installOne("kbd", `sha256:${bare(v1.digest)}`)
+      expect((yield* Effect.promise(() => installedPackage("kbd", cacheDir)))?.digest).toBe(bare(v1.digest))
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
     }),
   )
@@ -131,7 +134,7 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
       yield* Effect.all(
-        [discovery.installOne("kbd", bare(v1.digest), source), discovery.installOne("kbd", bare(v1.digest), source)],
+        [discovery.installOne("kbd", bare(v1.digest)), discovery.installOne("kbd", bare(v1.digest))],
         { concurrency: "unbounded" },
       )
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
@@ -142,9 +145,9 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
   it.live("a digest the index no longer carries installs nothing newer", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       index = { skills: [entry("1.1.0", v2)] }
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
       expect((yield* Effect.promise(() => installedPackage("kbd", cacheDir)))?.version).toBe("1.0.0")
     }),
@@ -154,11 +157,11 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
       index = { skills: [] }
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       index = { skills: [{ name: "kbd", version: "1.0.0", files: ["SKILL.md"], package: { digest: 5 } }] }
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       index = { skills: [entry("1.0.0", v1)] }
-      yield* discovery.installOne("kbd", "not-a-digest", source)
+      yield* discovery.installOne("kbd", "not-a-digest")
       expect(downloads).toEqual([])
       expect(yield* Effect.promise(() => installedPackage("kbd", cacheDir))).toBeUndefined()
     }),
@@ -167,10 +170,10 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
   it.live("a failed download keeps the old install", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       index = { skills: [entry("1.1.0", v2)] }
       broken.add("/lib/kbd-1.1.0.zip")
-      yield* discovery.installOne("kbd", bare(v2.digest), source)
+      yield* discovery.installOne("kbd", bare(v2.digest))
       const installed = yield* Effect.promise(() => installedPackage("kbd", cacheDir))
       expect(installed).toMatchObject({ digest: bare(v1.digest), version: "1.0.0" })
       expect(yield* Effect.promise(() => readFile(path.join(cacheDir, "kbd", "SKILL.md"), "utf8"))).toBe("# kbd v1")
@@ -189,7 +192,7 @@ describe("Discovery.installOne (PROGRAM-v6 H1)", () => {
       expect(RunScope.installFiles("kbd", root, bare(v1.digest))).toBeUndefined()
       // The run's install replaces it with the verified archive.
       const discovery = yield* Discovery.Service
-      yield* discovery.installOne("kbd", bare(v1.digest), source)
+      yield* discovery.installOne("kbd", bare(v1.digest))
       expect(downloads).toEqual(["/lib/kbd-1.0.0.zip"])
       expect(yield* Effect.promise(() => readFile(path.join(root, "SKILL.md"), "utf8"))).toBe("# kbd v1")
       expect(RunScope.installFiles("kbd", root, bare(v1.digest))).toBeDefined()

@@ -20,11 +20,13 @@ export const DESCRIPTION_CAP = 200
  * PURE. One line's worth of a description: whitespace collapsed, cut at the last word boundary at or before the
  * cap (a hard cut when the first word is longer than the cap, never inside a surrogate pair).
  */
-export function compact(description: string, cap: number = DESCRIPTION_CAP): string {
+export function compact(description: string): string {
   const flat = description.replace(/\s+/g, " ").trim()
-  if (flat.length <= cap) return flat
-  const boundary = flat.lastIndexOf(" ", cap)
-  return (boundary > 0 ? flat.slice(0, boundary) : flat.slice(0, cap).replace(/[\uD800-\uDBFF]$/, "")).trimEnd()
+  if (flat.length <= DESCRIPTION_CAP) return flat
+  const boundary = flat.lastIndexOf(" ", DESCRIPTION_CAP)
+  return (
+    boundary > 0 ? flat.slice(0, boundary) : flat.slice(0, DESCRIPTION_CAP).replace(/[\uD800-\uDBFF]$/, "")
+  ).trimEnd()
 }
 
 /** PURE. The skill list as the prompt carries it: one line per skill, in the given order. */
@@ -62,6 +64,7 @@ const layer = Layer.effect(
             skill.description === undefined ? [] : [{ name: skill.name, description: skill.description }],
           )
           .toSorted((a, b) => a.name.localeCompare(b.name))
+        if (only !== undefined && available.length === 0) return SystemContext.empty
         return SystemContext.make({
           key: SystemContext.Key.make("core/skill-guidance"),
           codec: Schema.toCodecJson(Schema.Array(Summary)),

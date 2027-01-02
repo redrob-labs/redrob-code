@@ -54,9 +54,9 @@ describe("SkillGuidance.load with a skill filter", () => {
     }).pipe(Effect.provide(layer)),
   )
 
-  it.effect("a filter naming a skill the agent cannot see lists nothing", () =>
+  it.effect("a filtered run whose skill moved out of the index emits no contradictory catalogue guidance", () =>
     Effect.gen(function* () {
-      expect(yield* baseline("missing")).toContain("No skills are currently available.")
+      expect(yield* baseline("missing")).toBe("")
     }).pipe(Effect.provide(layer)),
   )
 })
