@@ -240,14 +240,19 @@ const layer = Layer.effectDiscard(
           toModelOutput: ({ output }) => [{ type: "text", text: modelOutput(output) }],
           execute: (input, context) =>
             Effect.gen(function* () {
-              const skill = (yield* skills.list()).find((item) => item.name === input.skill)
+              // A hand-off session's run scope (permission/run-scope.ts) names the installed package root the
+              // scripts run from, whatever folder the skill list resolved the name to (PROGRAM-v6 H1 item 4).
+              const runScope = RunScope.get(context.sessionID)
+              const scopeRoot = runScope?.skill === input.skill ? runScope.root : undefined
+              const listed = (yield* skills.list()).find((item) => item.name === input.skill)
+              const located = scopeRoot === undefined ? listed?.location : path.join(scopeRoot, "SKILL.md")
               // Runs and loaded skills last as long as the daemon or the session, like the grant.
               const state = MobileProfile.skillState(context.sessionID)
-              if (!skill || path.basename(skill.location) !== "SKILL.md" || !state.loaded.has(skill.name))
+              if (located === undefined || path.basename(located) !== "SKILL.md" || !state.loaded.has(input.skill))
                 return yield* failure(
                   `${input.skill} is not a loaded skill with scripts. Load it with the skill tool first.`,
                 )
-              const skillRoot = real(path.dirname(skill.location))
+              const skillRoot = real(path.dirname(located))
               if (skillRoot === undefined) return yield* failure(`The folder of skill ${input.skill} is missing.`)
               const script = scriptPath(skillRoot, input.script)
               if (typeof script === "string") return yield* failure(script)
@@ -266,18 +271,17 @@ const layer = Layer.effectDiscard(
               if (refused) return yield* failure(refused)
 
               const count = state.runs++
-              const resource = `${skill.name}/scripts/${path.relative(path.join(skillRoot, "scripts"), script.file).replaceAll("\\", "/")}`
-              // A hand-off session's run scope (permission/run-scope.ts) replaces the run cap: only an entry of
-              // the approved package, installed unchanged at the scope's root, runs without asking; anything
-              // else in that session asks. The package is re-read here, just before the spawn.
-              const runScope = RunScope.get(context.sessionID)
+              const resource = `${input.skill}/scripts/${path.relative(path.join(skillRoot, "scripts"), script.file).replaceAll("\\", "/")}`
+              // A hand-off session's run scope replaces the run cap: only an entry of the approved package,
+              // installed unchanged at the scope's root, runs without asking; anything else in that session
+              // asks. The package is re-read here, just before the spawn.
               const scoped =
                 runScope !== undefined &&
                 count < runScope.maxScriptRuns &&
                 RunScope.key(runScope.root) === RunScope.key(skillRoot) &&
                 RunScope.check(
                   context.sessionID,
-                  skill.name,
+                  input.skill,
                   path.relative(skillRoot, script.file).replaceAll("\\", "/"),
                   script.install,
                 ).ok
@@ -287,7 +291,7 @@ const layer = Layer.effectDiscard(
                   resources: [resource],
                   save: [resource],
                   metadata: {
-                    skill: skill.name,
+                    skill: input.skill,
                     args,
                     cwd,
                     install: script.install,

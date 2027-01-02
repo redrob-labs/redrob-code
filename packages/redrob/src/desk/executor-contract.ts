@@ -214,6 +214,8 @@ export const RUNNER_REPLY_FILE = "reply.md"
 /** Finish reason when the offered package is not installed after one index refresh (PROGRAM-v5 C3). */
 export const PACKAGE_UNAVAILABLE = "package_unavailable"
 export const PACKAGE_UNAVAILABLE_TEXT = "This skill changed before it could run. Run it again from Chat."
+/** Finish reason when a run of the same skill with another digest is still going here (PROGRAM-v6 H1). */
+export const PREVIOUS_VERSION_RUNNING_TEXT = "이 스킬의 이전 버전이 아직 실행 중이에요. 끝난 뒤 다시 눌러 주세요."
 export const REPLY_MISSING_TEXT = "The runner finished without writing reply.md."
 export const BUILD_CAPPED_TEXT = "The build cap was reached; the document did not pass its checks."
 /** Interval at which the engine tails the runner journal (a local file read; Chat calls only for new lines). */

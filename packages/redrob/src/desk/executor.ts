@@ -46,6 +46,7 @@ import {
   MAX_RESULT_FILES,
   PACKAGE_UNAVAILABLE,
   PACKAGE_UNAVAILABLE_TEXT,
+  PREVIOUS_VERSION_RUNNING_TEXT,
   REPLY_MISSING_TEXT,
   RUN_CAPABILITY,
   SESSION_METADATA_KEY,
@@ -109,8 +110,8 @@ export type ExecutorOptions = {
   readonly preload?: (folder: string, sessionId: string, skill: string) => Promise<boolean>
   /** Writes a local line into the session as a synthetic message; default `SkillActivation.noteAt`. */
   readonly note?: (folder: string, sessionId: string, text: string) => Promise<boolean>
-  /** Re-pulls the configured skill indexes once (a wake for a digest not installed); default over the daemon. */
-  readonly refresh?: () => Promise<void>
+  /** Installs the card's package from the console library (`Discovery.installOne`); default over the app runtime. */
+  readonly install?: (skill: string, digest: string) => Promise<void>
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -120,6 +121,33 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 
 /** Runs this process is working on (module state: the relay and its runner are made again on sign-in). */
 const active = new Set<string>()
+/**
+ * Skills with a run under way here, by name: the digest the runs hold and how many hold it. A wake for the same
+ * skill with another digest is failed at once instead of swapping the install under the active run (H1 item 2).
+ */
+const activeSkills = new Map<string, { digest: string; count: number }>()
+
+function holdSkill(skill: string, digest: string): void {
+  const held = activeSkills.get(skill)
+  if (held) held.count += 1
+  else activeSkills.set(skill, { digest, count: 1 })
+}
+
+function releaseSkill(skill: string): void {
+  const held = activeSkills.get(skill)
+  if (!held) return
+  held.count -= 1
+  if (held.count === 0) activeSkills.delete(skill)
+}
+
+/** Default installer: the console library's archive for this digest, through the engine's Discovery service. */
+async function installPackage(skill: string, digest: string): Promise<void> {
+  const [{ AppRuntime }, { Discovery }] = await Promise.all([
+    import("@/effect/app-runtime"),
+    import("@/skill/discovery"),
+  ])
+  await AppRuntime.runPromise(Discovery.Service.use((discovery) => discovery.installOne(skill, digest)))
+}
 
 export function executorPath(): string {
   return path.join(deskHome(), ".redrob", "desk", EXECUTOR_JOURNAL)
@@ -556,18 +584,60 @@ export class ExecutorRunner {
   private async claimAndRun(wake: DeskRunPayload): Promise<boolean> {
     const id = wake.runId
     if ((await readEntries())[id]) return false
+    // Another digest of this skill is running here: the wake is claimed and failed, nothing is installed or swapped.
+    const busy = activeSkills.get(wake.skill)?.digest
+    if (busy !== undefined && busy !== wake.digest) {
+      this.log.warn(`executor: ${wake.skill} ${busy.slice(0, 12)} is still running here; ${id} is refused`)
+      await this.claimAndFail(wake, PREVIOUS_VERSION_RUNNING_TEXT)
+      return false
+    }
+    // Held from here so a second wake with another digest cannot swap the install before this run's claim.
+    holdSkill(wake.skill, wake.digest)
+    let started = false
+    try {
+      started = await this.installAndRun(wake)
+      return started
+    } finally {
+      if (!started) releaseSkill(wake.skill)
+    }
+  }
+
+  /** The wake while its skill is held: install the card's package when missing, claim, then run. */
+  private async installAndRun(wake: DeskRunPayload): Promise<boolean> {
+    const id = wake.runId
     let installed = await this.installed(wake.skill)
     if (installed?.digest !== wake.digest) {
-      // One re-pull of the skill indexes (redrob skill/discovery.ts installs the published archive), then look again.
-      await (this.options.refresh ?? (() => this.refresh()))().catch((error) =>
-        this.log.warn(`executor: skill refresh failed: ${message(error)}`),
+      // One install of the card's archive (H1: only that digest, verified; nothing newer), then look again.
+      await (this.options.install ?? installPackage)(wake.skill, wake.digest).catch((error) =>
+        this.log.warn(`executor: skill install failed: ${message(error)}`),
       )
       installed = await this.installed(wake.skill)
     }
-    // Still not here after the refresh (a deploy replaced the package, or the install failed): the run is
+    // Still not here after the install (the digest left the index, or the download failed): the run is
     // claimed and failed as `package_unavailable`, so Chat shows it instead of a silent no-show (PROGRAM-v5 C3).
-    const unavailable = installed?.digest !== wake.digest
-    if (unavailable) this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here`)
+    if (installed?.digest !== wake.digest) {
+      this.log.warn(`executor: ${wake.skill} ${wake.digest.slice(0, 12)} is not installed here`)
+      await this.claimAndFail(wake, PACKAGE_UNAVAILABLE_TEXT)
+      this.log.info(`executor: run ${id} failed (${PACKAGE_UNAVAILABLE})`)
+      return false
+    }
+    const claimed = await this.claim(wake)
+    if (!claimed) return false
+    this.log.info(`executor: running ${id}`)
+    const going = this.run(claimed.claim, claimed.auth, claimed.self)
+      .catch((error) => this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`))
+      .finally(() => {
+        active.delete(id)
+        releaseSkill(wake.skill)
+        this.running.delete(going)
+      })
+    this.running.add(going)
+    return true
+  }
+
+  /** Claims the run and journals its key; undefined when the server would not give it to this machine. */
+  private async claim(wake: DeskRunPayload): Promise<{ claim: ClaimResult; auth: ExecutorAuth; self: Machine } | undefined> {
+    const id = wake.runId
     const self = await machine()
     let claim: ClaimResult
     try {
@@ -590,7 +660,7 @@ export class ExecutorRunner {
     } catch (error) {
       if (settled(error)) await dropEntry(id).catch(() => undefined)
       this.log.warn(`executor: claim of ${id} failed: ${message(error)}`)
-      return false
+      return undefined
     }
     const auth: ExecutorAuth = {
       runId: id,
@@ -599,22 +669,16 @@ export class ExecutorRunner {
       version: claim.version,
       packageDigest: claim.packageDigest,
     }
-    if (unavailable) {
-      await this.report(auth, { completionVersion: 1, status: "failed", error: PACKAGE_UNAVAILABLE_TEXT }).catch((error) =>
-        this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`),
-      )
-      this.log.info(`executor: run ${id} failed (${PACKAGE_UNAVAILABLE})`)
-      return false
-    }
-    this.log.info(`executor: running ${id}`)
-    const going = this.run(claim, auth, self)
-      .catch((error) => this.log.warn(`executor: run ${id} could not be recorded: ${message(error)}`))
-      .finally(() => {
-        active.delete(id)
-        this.running.delete(going)
-      })
-    this.running.add(going)
-    return true
+    return { claim, auth, self }
+  }
+
+  /** Claims the run only to finish it as failed with `error`, so Chat shows why instead of a silent no-show. */
+  private async claimAndFail(wake: DeskRunPayload, error: string): Promise<void> {
+    const claimed = await this.claim(wake)
+    if (!claimed) return
+    await this.report(claimed.auth, { completionVersion: 1, status: "failed", error }).catch((cause) =>
+      this.log.warn(`executor: run ${wake.runId} could not be recorded: ${message(cause)}`),
+    )
   }
 
   private async run(claim: ClaimResult, auth: ExecutorAuth, self: Machine): Promise<void> {
@@ -683,11 +747,16 @@ export class ExecutorRunner {
     state.tailTimer.unref?.()
 
     // False (an ask, a deny, no such skill): the model loads the skill itself, as today.
-    await (this.options.preload ?? ((...args) => this.preload(...args)))(folder, sessionId, claim.skill.name).catch(
-      (error) => this.log.warn(`executor: preload of ${claim.skill.name} failed: ${message(error)}`),
-    )
+    const loaded = await (this.options.preload ?? ((...args) => this.preload(...args)))(
+      folder,
+      sessionId,
+      claim.skill.name,
+    ).catch((error) => {
+      this.log.warn(`executor: preload of ${claim.skill.name} failed: ${message(error)}`)
+      return false
+    })
     const sent = await this.daemon.raw("POST", `/api/session/${sessionId}/prompt`, {
-      prompt: { text: prompt(claim, folder, inputs) },
+      prompt: { text: prompt(claim, folder, inputs, loaded) },
     })
     if (sent.status >= 300) throw new Error(`could not send the prompt (${sent.status})`)
 
@@ -776,19 +845,6 @@ export class ExecutorRunner {
   private async note(folder: string, sessionId: string, text: string): Promise<boolean> {
     await this.daemon.raw("GET", `/api/session/${sessionId}`)
     return SkillActivation.noteAt(folder, { sessionID: sessionId, text })
-  }
-
-  /**
-   * One re-pull of `skills.urls`: the v1 skill service pulls them when an instance starts, so the desk
-   * folder's instance is disposed and listed again (existing routes; no new one).
-   */
-  private async refresh(): Promise<void> {
-    const dir = path.dirname(executorPath())
-    await mkdir(dir, { recursive: true })
-    const query = `?directory=${encodeURIComponent(dir)}`
-    await this.daemon.raw("POST", `/instance/dispose${query}`)
-    const listed = await this.daemon.raw("GET", `/skill${query}`)
-    if (listed.status >= 300) throw new Error(`skill list answered ${listed.status}`)
   }
 
   /**
@@ -1048,12 +1104,15 @@ export class ExecutorRunner {
   }
 }
 
-/** PURE. The run's prompt, from structured fields only. */
-export function prompt(claim: ClaimResult, folder: string, inputs: ImportResult): string {
+/** PURE. The run's prompt, from structured fields only; `loaded` when the preload put the skill in the session. */
+export function prompt(claim: ClaimResult, folder: string, inputs: ImportResult, loaded = false): string {
   const names = inputs.imported.length ? inputs.imported.join(", ") : "none"
   const failed = inputs.failed.map((f) => `\nnot imported: ${f.name} (${f.reason})`).join("")
+  const skill = loaded
+    ? `Skill ${claim.skill.name} (${claim.skill.entry ?? "SKILL.md"}) is already loaded in this session; do not load it again. Run it for the request below.\n`
+    : `Run skill ${claim.skill.name} (${claim.skill.entry ?? "SKILL.md"}) for the request below.\n`
   return (
-    `Run skill ${claim.skill.name} (${claim.skill.entry ?? "SKILL.md"}) for the request below.\n` +
+    skill +
     `Run folder: ${folder}\nInputs in assets/: ${names}${failed}\n` +
     `Reply in the language of the request.\n\nRequest:\n${claim.requestText}`
   )

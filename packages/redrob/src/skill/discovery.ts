@@ -4,14 +4,22 @@ import { NodePath } from "@effect/platform-node"
 import { Effect, Layer, Path, Schema, Context, Stream } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { withTransientReadRetry } from "@/util/effect-http-client"
+import { KeyedMutex } from "@redrob-code/core/effect/keyed-mutex"
 import { FSUtil } from "@redrob-code/core/fs-util"
 import { Global } from "@redrob-code/core/global"
 import { RunScope } from "@redrob-code/core/permission/run-scope"
+import { CONSOLE_SKILLS_URL } from "@redrob-code/core/plugin/provider/redrob-constants"
 import { Package } from "./package"
 
 const skillConcurrency = 4
 const attempt = <A>(f: () => A) => Effect.try({ try: f, catch: (error) => error })
 const fileConcurrency = 8
+
+/** A digest as the run card carries it: bare lower-case 64-hex, with any `sha256:` prefix dropped. */
+const bareDigest = (value: string) => {
+  const raw = value.trim().replace(/^sha256:/i, "").toLowerCase()
+  return /^[0-9a-f]{64}$/.test(raw) ? raw : undefined
+}
 
 class IndexPackage extends Schema.Class<IndexPackage>("IndexPackage")({
   url: Schema.String,
@@ -33,6 +41,13 @@ class Index extends Schema.Class<Index>("Index")({
 
 export interface Interface {
   readonly pull: (url: string) => Effect.Effect<string[]>
+  /**
+   * Installs one packaged skill from the console library (PROGRAM-v6 H1): the index entry named `name`
+   * must carry the bare digest the run card holds, and only the archive path runs (verify, stage, swap,
+   * last-known-good kept). Installs of one skill run one after another. A missing entry, another
+   * digest or a failed download installs nothing; the caller re-reads the install afterwards.
+   */
+  readonly installOne: (name: string, digest: string, source?: string) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@redrob/SkillDiscovery") {}
@@ -193,9 +208,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
       const digest = yield* fs
         .readFileStringSafe(path.join(root, ".redrob-digest"))
         .pipe(Effect.orElseSucceed(() => undefined))
+      const wanted = bareDigest(pkg.digest)
       if (
         current === version &&
-        digest === pkg.digest &&
+        wanted !== undefined &&
+        digest !== undefined &&
+        bareDigest(digest) === wanted &&
         (yield* fs.existsSafe(path.join(root, "SKILL.md"))) &&
         (yield* fs.existsSafe(RunScope.recordPath(skill.name, pkg.digest)))
       )
@@ -251,14 +269,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
         ),
       )
 
-    const pull = Effect.fn("Discovery.pull")(function* (url: string) {
-      const base = url.endsWith("/") ? url : `${url}/`
-      const index = new URL("index.json", base).href
-      const host = base.slice(0, -1)
-
+    const fetchIndex = Effect.fn("Discovery.fetchIndex")(function* (index: string) {
       yield* Effect.logInfo("fetching index", { url: index })
-
-      const data = yield* HttpClientRequest.get(index).pipe(
+      return yield* HttpClientRequest.get(index).pipe(
         HttpClientRequest.acceptJson,
         http.execute,
         Effect.flatMap(HttpClientResponse.schemaBodyJson(Index)),
@@ -266,6 +279,50 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
           Effect.logError("failed to fetch index", { url: index, error: err }).pipe(Effect.as(null)),
         ),
       )
+    })
+
+    const decodePackage = (skill: IndexSkill) =>
+      skill.package === undefined
+        ? Effect.succeed(undefined)
+        : Schema.decodeUnknownEffect(IndexPackage)(skill.package).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("invalid skill package entry", { skill: skill.name, error }).pipe(
+                Effect.as(undefined),
+              ),
+            ),
+          )
+
+    const installs = KeyedMutex.makeUnsafe<string>()
+
+    const installOne = Effect.fn("Discovery.installOne")(function* (
+      name: string,
+      digest: string,
+      source: string = CONSOLE_SKILLS_URL,
+    ) {
+      const wanted = bareDigest(digest)
+      if (wanted === undefined) return yield* Effect.logWarning("skill install refused: malformed digest", { name })
+      const base = source.endsWith("/") ? source : `${source}/`
+      const index = new URL("index.json", base).href
+      yield* installs.withLock(name)(
+        Effect.gen(function* () {
+          const data = yield* fetchIndex(index)
+          const skill = data?.skills.find((item) => item.name === name)
+          const pkg = skill === undefined ? undefined : yield* decodePackage(skill)
+          if (skill === undefined || pkg === undefined || skill.version === undefined)
+            return yield* Effect.logWarning("skill package not in the index", { name })
+          if (bareDigest(pkg.digest) !== wanted)
+            return yield* Effect.logWarning("skill package digest differs from the run's", { name })
+          yield* pullPackage(skill, pkg, skill.version, path.join(cache, name), index)
+        }),
+      )
+    })
+
+    const pull = Effect.fn("Discovery.pull")(function* (url: string) {
+      const base = url.endsWith("/") ? url : `${url}/`
+      const index = new URL("index.json", base).href
+      const host = base.slice(0, -1)
+
+      const data = yield* fetchIndex(index)
 
       if (!data) return []
 
@@ -283,17 +340,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
           Effect.gen(function* () {
             const root = path.join(cache, skill.name)
             const installed = () => fs.existsSafe(path.join(root, "SKILL.md"))
-            const pkg =
-              skill.package === undefined
-                ? undefined
-                : yield* Schema.decodeUnknownEffect(IndexPackage)(skill.package).pipe(
-                    Effect.catch((error) =>
-                      Effect.logWarning("invalid skill package entry", {
-                        skill: skill.name,
-                        error,
-                      }).pipe(Effect.as(undefined)),
-                    ),
-                  )
+            const pkg = yield* decodePackage(skill)
             // A malformed package entry keeps an existing package install; per-file runs only when none exists.
             const keepPackage =
               skill.package !== undefined &&
@@ -326,7 +373,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | Path.Path | HttpClient
       return dirs.filter((dir): dir is string => dir !== null)
     })
 
-    return Service.of({ pull })
+    return Service.of({ pull, installOne })
   }),
 )
 
